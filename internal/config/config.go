@@ -1,13 +1,17 @@
 // Package config memuat konfigurasi aplikasi dari environment variables
 package config
 
-import "os"
+import (
+	"os"
+	"strings"
+)
 
 // Config menyimpan semua konfigurasi yang dibutuhkan aplikasi
 type Config struct {
+	Mode             string // "lite" atau "full" (default: lite jika DATABASE_URL kosong)
 	AppPort          string // Port HTTP server (default: 8080)
 	APIKey           string // API key untuk autentikasi (kosong = tanpa auth)
-	DatabaseURL      string // URL koneksi PostgreSQL
+	DatabaseURL      string // URL koneksi PostgreSQL (opsional di mode lite)
 	RedisURL         string // Alamat Redis untuk job queue
 	AnthropicAPIKey  string // API key Anthropic untuk LLM
 	LLMModel         string // Model LLM yang digunakan (default: claude-sonnet-4-5)
@@ -19,14 +23,33 @@ type Config struct {
 	TimeoutSeconds   int    // Timeout eksekusi test (detik)
 	ScreenshotsPath  string // Direktori penyimpanan screenshot
 	ReportsPath      string // Direktori penyimpanan laporan HTML
+	SpecsDir         string // Direktori spec YAML/JSON (default: ./specs)
+	ArtifactsDir     string // Direktori artifact/run history lite (default: ./data/runs)
+	ChromePath       string // Path eksplisit Google Chrome lokal (opsional)
+	Headless         bool   // Headless browser default (default: true)
 }
 
 // Load membaca konfigurasi dari environment variables dengan nilai default
 func Load() *Config {
+	dbURL := os.Getenv("DATABASE_URL")
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("GOTEST_MODE")))
+	if mode == "" {
+		if dbURL == "" {
+			mode = "lite"
+		} else {
+			mode = "full"
+		}
+	}
+	headless := true
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("GOTEST_HEADLESS"))); v == "false" || v == "0" {
+		headless = false
+	}
+
 	return &Config{
+		Mode:             mode,
 		AppPort:          getEnv("APP_PORT", "8080"),
 		APIKey:           getEnv("API_KEY", ""),
-		DatabaseURL:      getEnv("DATABASE_URL", "postgres://postgres:password@localhost:5432/gotest_agent?sslmode=disable"),
+		DatabaseURL:      dbURL,
 		RedisURL:         getEnv("REDIS_URL", "localhost:6379"),
 		AnthropicAPIKey:  getEnv("ANTHROPIC_API_KEY", ""),
 		LLMModel:         getEnv("LLM_MODEL", "claude-sonnet-4-5"),
@@ -38,6 +61,10 @@ func Load() *Config {
 		TimeoutSeconds:   300,
 		ScreenshotsPath:  getEnv("SCREENSHOTS_PATH", "./data/screenshots"),
 		ReportsPath:      getEnv("REPORTS_PATH", "./data/reports"),
+		SpecsDir:         getEnv("SPECS_DIR", "./specs"),
+		ArtifactsDir:     getEnv("ARTIFACTS_PATH", "./data/runs"),
+		ChromePath:       getEnv("GOTEST_CHROME_PATH", ""),
+		Headless:         headless,
 	}
 }
 

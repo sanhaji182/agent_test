@@ -57,11 +57,18 @@ type TestFile struct {
 
 // RunResult adalah hasil eksekusi test
 type RunResult struct {
-	Passed    int       `json:"passed"`
-	Failed    int       `json:"failed"`
-	Total     int       `json:"total"`
-	Failures  []Failure `json:"failures"`
-	VideoPath string    `json:"video_path,omitempty"` // Path ke file video recording
+	Passed          int              `json:"passed"`
+	Failed          int              `json:"failed"`
+	Total           int              `json:"total"`
+	Failures        []Failure        `json:"failures"`
+	VideoPath       string           `json:"video_path,omitempty"` // Path ke file video recording
+	DurationMs      int64            `json:"duration_ms,omitempty"`
+	Cases           []CaseResult     `json:"cases,omitempty"`
+	GuardViolations []GuardViolation `json:"guard_violations,omitempty"`
+	APILogs         []APILogEntry    `json:"api_logs,omitempty"`
+	Screenshots     []string         `json:"screenshots,omitempty"`
+	TracePath       string           `json:"trace_path,omitempty"`
+	ReportPath      string           `json:"report_path,omitempty"`
 }
 
 // Failure menyimpan detail test yang gagal
@@ -69,6 +76,10 @@ type Failure struct {
 	Test       string `json:"test"`
 	Message    string `json:"message"`
 	Screenshot string `json:"screenshot_url,omitempty"`
+	Category   string `json:"category,omitempty"`
+	StepIndex  int    `json:"step_index,omitempty"`
+	StepName   string `json:"step_name,omitempty"`
+	URL        string `json:"url,omitempty"`
 }
 
 // TestRun adalah objek utama yang merepresentasikan satu sesi pengujian

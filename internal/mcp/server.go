@@ -1,67 +1,140 @@
-// Package mcp menyediakan MCP (Model Context Protocol) server untuk integrasi IDE.
-// Tools: run_tests, analyze_project, generate_test_plan, get_run_status
+// Package mcp provides the Model Context Protocol (MCP) server for IDE & AI Agent integration.
+// Deterministic offline tools: list_specs, run_spec, run_suite, get_run_report
+// Optional LLM tools: run_tests, analyze_project, generate_test_plan, get_run_status
 package mcp
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-go-golems/gotest-agent/internal/agent"
+	"github.com/go-go-golems/gotest-agent/internal/report"
+	"github.com/go-go-golems/gotest-agent/internal/runstore"
+	"github.com/go-go-golems/gotest-agent/internal/spec"
 	"github.com/google/uuid"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
 
-// Server adalah MCP server yang mengekspos tools ke IDE (Cursor, VS Code)
+// Server exposes GoTest Agent tools via MCP stdio.
 type Server struct {
 	mcpServer *server.MCPServer
 	agent     *agent.Agent
 	llm       agent.LLM
-	runs      map[string]*agent.TestRun // Penyimpanan run di memori
+	specsDir  string
+	runStore  *runstore.Store
+
+	mu   sync.RWMutex
+	runs map[string]*agent.TestRun
 }
 
-// NewServer membuat MCP server baru dengan agent dan LLM
+// NewServer creates an MCP server with optional Agent/LLM and default Lite spec support.
 func NewServer(a *agent.Agent, llm agent.LLM) *Server {
-	s := server.NewMCPServer("gotest-agent", "1.0.0")
-	srv := &Server{mcpServer: s, agent: a, llm: llm, runs: make(map[string]*agent.TestRun)}
+	rs, _ := runstore.New("./data/runs")
+	return NewLiteServer("./specs", rs, a, llm)
+}
+
+// NewLiteServer creates an MCP server configured with explicit specsDir and runstore.
+func NewLiteServer(specsDir string, rs *runstore.Store, a *agent.Agent, llm agent.LLM) *Server {
+	if specsDir == "" {
+		specsDir = "./specs"
+	}
+	s := server.NewMCPServer("gotest-agent", "2.0.0-lite")
+	srv := &Server{
+		mcpServer: s,
+		agent:     a,
+		llm:       llm,
+		specsDir:  specsDir,
+		runStore:  rs,
+		runs:      make(map[string]*agent.TestRun),
+	}
 	srv.registerTools()
 	return srv
 }
 
-// registerTools mendaftarkan semua MCP tools
 func (s *Server) registerTools() {
-	// Tool: jalankan test lengkap
+	// --- Deterministic Offline Tools (Zero LLM, Zero Docker) ---
+	s.mcpServer.AddTool(
+		mcp.NewTool("list_specs",
+			mcp.WithDescription("List discovered test projects and scenarios (offline, deterministic)"),
+			mcp.WithString("specs_dir", mcp.Description("Root specs directory (default ./specs)")),
+			mcp.WithString("project", mcp.Description("Filter by project name")),
+			mcp.WithString("module", mcp.Description("Filter by module")),
+			mcp.WithString("tag", mcp.Description("Filter by tag")),
+		),
+		s.handleListSpecs,
+	)
+
+	s.mcpServer.AddTool(
+		mcp.NewTool("run_spec",
+			mcp.WithDescription("Execute a single deterministic UI or API test case offline using local Chrome or net/http"),
+			mcp.WithString("spec_path", mcp.Description("Path to a specific YAML/JSON spec file")),
+			mcp.WithString("project", mcp.Description("Project name or directory under specs_dir")),
+			mcp.WithString("case_id", mcp.Description("Specific test case ID inside project")),
+			mcp.WithString("specs_dir", mcp.Description("Root specs directory (default ./specs)")),
+			mcp.WithString("base_url", mcp.Description("Optional base_url override")),
+			mcp.WithBoolean("headed", mcp.Description("Show Chrome browser window")),
+			mcp.WithBoolean("uat", mcp.Description("Enable UAT mode (headed + slow motion + HUD + screenshots)")),
+			mcp.WithBoolean("video", mcp.Description("Record WebM video")),
+		),
+		s.handleRunSpec,
+	)
+
+	s.mcpServer.AddTool(
+		mcp.NewTool("run_suite",
+			mcp.WithDescription("Execute a project suite or filtered module/tag offline with 0 false-green guards"),
+			mcp.WithString("project", mcp.Required(), mcp.Description("Project name or directory")),
+			mcp.WithString("specs_dir", mcp.Description("Root specs directory (default ./specs)")),
+			mcp.WithString("module", mcp.Description("Filter by module")),
+			mcp.WithString("tag", mcp.Description("Filter by tag")),
+			mcp.WithString("base_url", mcp.Description("Optional base_url override")),
+			mcp.WithBoolean("headed", mcp.Description("Show Chrome browser window")),
+			mcp.WithBoolean("video", mcp.Description("Record WebM video")),
+		),
+		s.handleRunSuite,
+	)
+
+	s.mcpServer.AddTool(
+		mcp.NewTool("get_run_report",
+			mcp.WithDescription("Get structured run summary, guard violations, failures, and HTML report path"),
+			mcp.WithString("run_id", mcp.Required(), mcp.Description("Run ID")),
+		),
+		s.handleGetRunReport,
+	)
+
+	// --- Optional LLM Pipeline Tools ---
 	s.mcpServer.AddTool(
 		mcp.NewTool("run_tests",
-			mcp.WithDescription("Run tests on a project"),
+			mcp.WithDescription("Run LLM-driven tests on a project (requires LLM API key; prefer run_spec/run_suite for deterministic tests)"),
 			mcp.WithString("project_path", mcp.Required(), mcp.Description("Path to project")),
 			mcp.WithString("requirements", mcp.Description("Test requirements")),
 		),
 		s.handleRunTests,
 	)
 
-	// Tool: analisis kode project
 	s.mcpServer.AddTool(
 		mcp.NewTool("analyze_project",
-			mcp.WithDescription("Analyze a project codebase"),
+			mcp.WithDescription("Analyze a project codebase via LLM"),
 			mcp.WithString("project_path", mcp.Required(), mcp.Description("Path to project")),
 		),
 		s.handleAnalyzeProject,
 	)
 
-	// Tool: buat test plan
 	s.mcpServer.AddTool(
 		mcp.NewTool("generate_test_plan",
-			mcp.WithDescription("Generate a test plan for a project"),
+			mcp.WithDescription("Generate a test plan for a project via LLM"),
 			mcp.WithString("project_path", mcp.Required(), mcp.Description("Path to project")),
 			mcp.WithString("requirements", mcp.Description("Test requirements")),
 		),
 		s.handleGenerateTestPlan,
 	)
 
-	// Tool: cek status run
 	s.mcpServer.AddTool(
 		mcp.NewTool("get_run_status",
 			mcp.WithDescription("Get status of a test run"),
@@ -71,8 +144,243 @@ func (s *Server) registerTools() {
 	)
 }
 
-// handleRunTests menjalankan full test pipeline dan mengembalikan hasil
+func (s *Server) handleListSpecs(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	specsDir := strArg(req.Params.Arguments, "specs_dir", s.specsDir)
+	projFilter := strArg(req.Params.Arguments, "project", "")
+	modFilter := strArg(req.Params.Arguments, "module", "")
+	tagFilter := strArg(req.Params.Arguments, "tag", "")
+
+	projects, err := spec.DiscoverProjects(specsDir)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("discover projects failed: %v", err)), nil
+	}
+
+	type projectEntry struct {
+		Name    string               `json:"name"`
+		BaseURL string               `json:"base_url"`
+		Dir     string               `json:"dir"`
+		Cases   []*spec.TestCaseSpec `json:"cases"`
+	}
+	var out []projectEntry
+	for _, p := range projects {
+		if projFilter != "" && !strings.EqualFold(p.Name, projFilter) && filepath.Base(p.Dir) != projFilter {
+			continue
+		}
+		cases, err := spec.DiscoverCases(p.Dir)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("discover cases for %s: %v", p.Name, err)), nil
+		}
+		filtered := spec.FilterCases(cases, "", modFilter, tagFilter, "")
+		out = append(out, projectEntry{
+			Name:    p.Name,
+			BaseURL: p.BaseURL,
+			Dir:     p.Dir,
+			Cases:   filtered,
+		})
+	}
+	b, _ := json.MarshalIndent(out, "", "  ")
+	return mcp.NewToolResultText(string(b)), nil
+}
+
+func (s *Server) handleRunSpec(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	specPath := strArg(req.Params.Arguments, "spec_path", "")
+	projName := strArg(req.Params.Arguments, "project", "")
+	caseID := strArg(req.Params.Arguments, "case_id", "")
+	specsDir := strArg(req.Params.Arguments, "specs_dir", s.specsDir)
+	baseURL := strArg(req.Params.Arguments, "base_url", "")
+	headed := boolArg(req.Params.Arguments, "headed")
+	uat := boolArg(req.Params.Arguments, "uat")
+	video := boolArg(req.Params.Arguments, "video")
+
+	var proj *spec.ProjectConfig
+	var cases []*spec.TestCaseSpec
+	var err error
+
+	if specPath != "" {
+		cases, proj, err = spec.LoadCaseFile(specPath)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("load spec_path: %v", err)), nil
+		}
+		if caseID != "" {
+			cases = spec.FilterCases(cases, caseID, "", "", "")
+		}
+	} else if projName != "" {
+		proj, err = resolveProject(specsDir, projName)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		all, err := spec.DiscoverCases(proj.Dir)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		cases = spec.FilterCases(all, caseID, "", "", "")
+	} else {
+		return mcp.NewToolResultError("provide either spec_path or project (+ optional case_id)"), nil
+	}
+
+	if len(cases) == 0 {
+		return mcp.NewToolResultError("no matching test cases found"), nil
+	}
+	return s.executeDeterministic(ctx, proj, cases, baseURL, headed, uat, video)
+}
+
+func (s *Server) handleRunSuite(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	projName := strArg(req.Params.Arguments, "project", "")
+	specsDir := strArg(req.Params.Arguments, "specs_dir", s.specsDir)
+	mod := strArg(req.Params.Arguments, "module", "")
+	tag := strArg(req.Params.Arguments, "tag", "")
+	baseURL := strArg(req.Params.Arguments, "base_url", "")
+	headed := boolArg(req.Params.Arguments, "headed")
+	video := boolArg(req.Params.Arguments, "video")
+
+	proj, err := resolveProject(specsDir, projName)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	all, err := spec.DiscoverCases(proj.Dir)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	cases := spec.FilterCases(all, "", mod, tag, "")
+	if len(cases) == 0 {
+		return mcp.NewToolResultError("no matching test cases found"), nil
+	}
+	return s.executeDeterministic(ctx, proj, cases, baseURL, headed, false, video)
+}
+
+func (s *Server) executeDeterministic(
+	ctx context.Context,
+	proj *spec.ProjectConfig,
+	cases []*spec.TestCaseSpec,
+	baseURL string,
+	headed, uat, video bool,
+) (*mcp.CallToolResult, error) {
+	runID := uuid.New().String()
+	artDir := filepath.Join("./data/runs", runID, "artifacts")
+	if s.runStore != nil {
+		if d, err := s.runStore.ArtifactsDir(runID); err == nil {
+			artDir = d
+		}
+	}
+
+	var uiCases, apiCases []*spec.TestCaseSpec
+	for _, c := range cases {
+		if strings.EqualFold(c.Type, "api") {
+			apiCases = append(apiCases, c)
+		} else {
+			uiCases = append(uiCases, c)
+		}
+	}
+
+	combined := &agent.RunResult{Failures: []agent.Failure{}}
+	if len(uiCases) > 0 {
+		pwRunner := agent.NewNativePlaywrightRunner(agent.PlaywrightOptions{
+			Headless:        !headed && !uat,
+			UATMode:         uat,
+			RecordVideo:     video,
+			ArtifactsDir:    artDir,
+			BaseURLOverride: baseURL,
+			StrictMode:      true,
+		})
+		res, err := pwRunner.RunSpecSuite(ctx, proj, uiCases)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("ui execution failed: %v", err)), nil
+		}
+		mergeResult(combined, res)
+	}
+	if len(apiCases) > 0 {
+		apiRunner := agent.NewNativeAPIRunner(agent.APIOptions{BaseURLOverride: baseURL})
+		res, err := apiRunner.RunSpecSuite(ctx, proj, apiCases)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("api execution failed: %v", err)), nil
+		}
+		mergeResult(combined, res)
+	}
+
+	state := agent.StateDone
+	if combined.Failed > 0 || len(combined.GuardViolations) > 0 {
+		state = agent.StateFailed
+	}
+
+	now := time.Now()
+	targetBase := proj.BaseURL
+	if baseURL != "" {
+		targetBase = baseURL
+	}
+	tr := &agent.TestRun{
+		ID:          runID,
+		ProjectPath: targetBase,
+		Mode:        "deterministic",
+		State:       state,
+		RunResult:   combined,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		FinishedAt:  &now,
+	}
+
+	// Write UAT HTML report
+	var repPath string
+	if s.runStore != nil {
+		if rd, err := s.runStore.RunDir(runID); err == nil {
+			repPath = filepath.Join(rd, "report.html")
+			if f, err := os.Create(repPath); err == nil {
+				_ = report.GenerateUATReport(f, tr, report.UATReportMeta{
+					ProjectName: proj.Name,
+					Mode:        "MCP Deterministic",
+				})
+				_ = f.Close()
+				combined.ReportPath = repPath
+			}
+			_ = s.runStore.Save(&runstore.RunRecord{
+				ID:           runID,
+				ProjectName:  proj.Name,
+				ProjectDir:   proj.Dir,
+				BaseURL:      targetBase,
+				Mode:         "mcp",
+				State:        state,
+				Result:       combined,
+				ReportPath:   repPath,
+				ArtifactsDir: artDir,
+				CreatedAt:    now,
+				FinishedAt:   &now,
+			})
+		}
+	}
+
+	s.mu.Lock()
+	s.runs[runID] = tr
+	s.mu.Unlock()
+
+	b, _ := json.MarshalIndent(tr, "", "  ")
+	return mcp.NewToolResultText(string(b)), nil
+}
+
+func (s *Server) handleGetRunReport(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	runID := strArg(req.Params.Arguments, "run_id", "")
+
+	s.mu.RLock()
+	tr, ok := s.runs[runID]
+	s.mu.RUnlock()
+	if ok {
+		b, _ := json.MarshalIndent(tr, "", "  ")
+		return mcp.NewToolResultText(string(b)), nil
+	}
+
+	if s.runStore != nil {
+		if rec, err := s.runStore.Get(runID); err == nil {
+			b, _ := json.MarshalIndent(rec, "", "  ")
+			return mcp.NewToolResultText(string(b)), nil
+		}
+	}
+	return mcp.NewToolResultError(fmt.Sprintf("run %s not found", runID)), nil
+}
+
+// --- Legacy LLM-based tools ---
+
 func (s *Server) handleRunTests(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if s.agent == nil || s.llm == nil {
+		return mcp.NewToolResultError("LLM not configured; use deterministic tools run_spec / run_suite instead, or set ANTHROPIC_API_KEY"), nil
+	}
 	path, _ := req.Params.Arguments["project_path"].(string)
 	reqs, _ := req.Params.Arguments["requirements"].(string)
 
@@ -84,7 +392,9 @@ func (s *Server) handleRunTests(ctx context.Context, req mcp.CallToolRequest) (*
 		CreatedAt:    time.Now(),
 		UpdatedAt:    time.Now(),
 	}
+	s.mu.Lock()
 	s.runs[run.ID] = run
+	s.mu.Unlock()
 
 	if err := s.agent.Execute(ctx, run); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("run failed: %v", err)), nil
@@ -94,10 +404,11 @@ func (s *Server) handleRunTests(ctx context.Context, req mcp.CallToolRequest) (*
 	return mcp.NewToolResultText(string(result)), nil
 }
 
-// handleAnalyzeProject menganalisis kode project via LLM
 func (s *Server) handleAnalyzeProject(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if s.llm == nil {
+		return mcp.NewToolResultError("LLM not configured; set ANTHROPIC_API_KEY to use analyze_project"), nil
+	}
 	path, _ := req.Params.Arguments["project_path"].(string)
-
 	analysis, err := s.llm.AnalyzeCodebase(ctx, path)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("analysis failed: %v", err)), nil
@@ -105,8 +416,10 @@ func (s *Server) handleAnalyzeProject(ctx context.Context, req mcp.CallToolReque
 	return mcp.NewToolResultText(analysis), nil
 }
 
-// handleGenerateTestPlan membuat test plan dari analisis + requirements
 func (s *Server) handleGenerateTestPlan(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if s.llm == nil {
+		return mcp.NewToolResultError("LLM not configured; set ANTHROPIC_API_KEY to use generate_test_plan"), nil
+	}
 	path, _ := req.Params.Arguments["project_path"].(string)
 	reqs, _ := req.Params.Arguments["requirements"].(string)
 
@@ -114,30 +427,72 @@ func (s *Server) handleGenerateTestPlan(ctx context.Context, req mcp.CallToolReq
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("analysis failed: %v", err)), nil
 	}
-
 	plan, err := s.llm.GenerateTestPlan(ctx, analysis, reqs)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("plan generation failed: %v", err)), nil
 	}
-
 	result, _ := json.Marshal(plan)
 	return mcp.NewToolResultText(string(result)), nil
 }
 
-// handleGetRunStatus mengembalikan status run berdasarkan ID
-func (s *Server) handleGetRunStatus(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (s *Server) handleGetRunStatus(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	runID, _ := req.Params.Arguments["run_id"].(string)
-
+	s.mu.RLock()
 	run, ok := s.runs[runID]
+	s.mu.RUnlock()
 	if !ok {
 		return mcp.NewToolResultError(fmt.Sprintf("run %s not found", runID)), nil
 	}
-
 	result, _ := json.Marshal(run)
 	return mcp.NewToolResultText(string(result)), nil
 }
 
-// Serve memulai MCP server via stdio (untuk koneksi dari IDE)
+// Serve starts the MCP server via stdio.
 func (s *Server) Serve() error {
 	return server.ServeStdio(s.mcpServer)
+}
+
+func resolveProject(specsDir, name string) (*spec.ProjectConfig, error) {
+	if info, err := os.Stat(name); err == nil && info.IsDir() {
+		return spec.LoadProject(name)
+	}
+	projects, err := spec.DiscoverProjects(specsDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range projects {
+		if strings.EqualFold(p.Name, name) || filepath.Base(p.Dir) == name {
+			return p, nil
+		}
+	}
+	return nil, fmt.Errorf("project %q not found in %s", name, specsDir)
+}
+
+func strArg(args map[string]any, key, def string) string {
+	if v, ok := args[key].(string); ok && strings.TrimSpace(v) != "" {
+		return v
+	}
+	return def
+}
+
+func boolArg(args map[string]any, key string) bool {
+	if v, ok := args[key].(bool); ok {
+		return v
+	}
+	return false
+}
+
+func mergeResult(dst, src *agent.RunResult) {
+	if src == nil {
+		return
+	}
+	dst.Passed += src.Passed
+	dst.Failed += src.Failed
+	dst.Total += src.Total
+	dst.DurationMs += src.DurationMs
+	dst.Failures = append(dst.Failures, src.Failures...)
+	dst.Cases = append(dst.Cases, src.Cases...)
+	dst.GuardViolations = append(dst.GuardViolations, src.GuardViolations...)
+	dst.APILogs = append(dst.APILogs, src.APILogs...)
+	dst.Screenshots = append(dst.Screenshots, src.Screenshots...)
 }

@@ -28,11 +28,15 @@ import (
 	"github.com/go-go-golems/gotest-agent/internal/release"
 	"github.com/go-go-golems/gotest-agent/internal/report"
 	testrunner "github.com/go-go-golems/gotest-agent/internal/runner"
+	"github.com/go-go-golems/gotest-agent/internal/runstore"
 	"github.com/go-go-golems/gotest-agent/internal/schedule"
+	"github.com/go-go-golems/gotest-agent/internal/spec"
 	"github.com/go-go-golems/gotest-agent/internal/visual"
 	"github.com/go-go-golems/gotest-agent/internal/webhook"
+	"github.com/go-go-golems/gotest-agent/internal/webui"
 	"github.com/go-go-golems/gotest-agent/internal/workflow"
 	"github.com/google/uuid"
+	"gopkg.in/yaml.v3"
 )
 
 type Server struct {
@@ -50,6 +54,8 @@ type Server struct {
 	notifs     *notify.Store
 	reviews    *workflow.ReviewStore
 	suites     *workflow.SuiteStore
+	runStore   *runstore.Store
+	liteUI     *webui.Handler
 }
 
 func NewServer(cfg *config.Config, store db.RunStore, settingsStore *db.SettingsStore) *Server {
@@ -68,6 +74,18 @@ func NewServer(cfg *config.Config, store db.RunStore, settingsStore *db.Settings
 		scheduleStore = schedule.NewDBStore(pgStore.Pool())
 	}
 
+	evStore := events.NewStore()
+	artDir := cfg.ArtifactsDir
+	if artDir == "" {
+		artDir = "./data/runs"
+	}
+	specsDir := cfg.SpecsDir
+	if specsDir == "" {
+		specsDir = "./specs"
+	}
+	rs, _ := runstore.New(artDir)
+	liteUI, _ := webui.NewHandler(specsDir, rs, evStore)
+
 	s := &Server{
 		router:     r,
 		cfg:        cfg,
@@ -75,7 +93,7 @@ func NewServer(cfg *config.Config, store db.RunStore, settingsStore *db.Settings
 		settings:   settingsStore,
 		projects:   projectStore,
 		planning:   planningStore,
-		events:     events.NewStore(),
+		events:     evStore,
 		recordings: recordings.NewStore(),
 		visuals:    visual.NewStore(),
 		schedules:  scheduleStore,
@@ -83,6 +101,8 @@ func NewServer(cfg *config.Config, store db.RunStore, settingsStore *db.Settings
 		notifs:     notify.NewStore(),
 		reviews:    workflow.NewReviewStore(),
 		suites:     workflow.NewSuiteStore(),
+		runStore:   rs,
+		liteUI:     liteUI,
 	}
 	s.routes()
 	return s
@@ -124,14 +144,23 @@ func isValidID(id string) bool {
 func (s *Server) routes() {
 	s.router.Get("/health", s.handleHealth)
 
-	// Serve recorded videos
+	// Serve recorded videos from unified artifacts directory (with legacy fallback)
 	s.router.Get("/videos/{filename}", func(w http.ResponseWriter, r *http.Request) {
-		filename := chi.URLParam(r, "filename")
+		filename := filepath.Base(chi.URLParam(r, "filename"))
+		if s.cfg != nil && s.cfg.ArtifactsDir != "" {
+			p := filepath.Join(s.cfg.ArtifactsDir, filename)
+			if _, err := os.Stat(p); err == nil {
+				http.ServeFile(w, r, p)
+				return
+			}
+		}
 		http.ServeFile(w, r, filepath.Join("/tmp/agent_test/videos", filename))
 	})
 
 	s.router.Route("/api/v1", func(r chi.Router) {
 		r.Use(s.apiKeyAuth)
+		// Deterministic offline spec runner
+		r.Post("/specs/run", s.handleRunDeterministicSpec)
 		// Projects
 		r.Post("/projects", s.handleCreateProject)
 		r.Get("/projects", s.handleListProjects)
@@ -259,6 +288,15 @@ func (s *Server) routes() {
 		r.Use(s.apiKeyAuth)
 		r.Handle("/videos/*", http.StripPrefix("/videos/", http.FileServer(http.Dir("/data/videos"))))
 	})
+
+	// Mount Embedded Modern QA Studio UI when liteUI is initialized
+	if s.liteUI != nil {
+		s.router.Handle("/api/lite/*", s.liteUI)
+		s.router.Handle("/assets/*", s.liteUI)
+		s.router.Get("/", func(w http.ResponseWriter, r *http.Request) {
+			s.liteUI.ServeHTTP(w, r)
+		})
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -1211,8 +1249,12 @@ func (s *Server) executeApprovedTestCaseRun(run *agent.TestRun, tc *planning.Tes
 		"files":        fmt.Sprintf("%d", len(run.TestFiles)),
 	})
 
-	if os.Getenv("GOTEST_APPROVED_CASE_RUNNER") == "docker" {
+	switch os.Getenv("GOTEST_APPROVED_CASE_RUNNER") {
+	case "docker":
 		s.executeApprovedTestCaseWithDocker(ctx, run, tc)
+		return
+	case "native":
+		s.executeApprovedTestCaseNative(ctx, run, tc)
 		return
 	}
 
@@ -1920,7 +1962,13 @@ func (s *Server) executeRealRun(run *agent.TestRun) {
 	s.events.Emit(run.ID, "step_completed", "running", "Skrip Playwright berhasil digenerate oleh AI, mengeksekusi...", nil)
 
 	// Create runner
-	runner := agent.NewPlaywrightRunner("/tmp/agent_test/videos", llm)
+	artDir := "/tmp/agent_test/videos"
+	if s.cfg != nil && s.cfg.ArtifactsDir != "" {
+		artDir = filepath.Join(s.cfg.ArtifactsDir, run.ID, "artifacts")
+	}
+	runner := agent.NewPlaywrightRunner(artDir, llm)
+	execCtx := execution.NewContext(s.events, s.recordings, s.visuals)
+	runner.SetExecContext(execCtx, run.ID)
 
 	// Execute via Playwright
 	nowMs := time.Now().UnixMilli()
@@ -1938,15 +1986,22 @@ func (s *Server) executeRealRun(run *agent.TestRun) {
 		run.VideoStatus = "failed"
 		s.events.Emit(run.ID, "run_failed", "failed", "Execution error: "+err.Error(), nil)
 	} else {
-		run.State = agent.StateDone
 		run.RunResult = result
-		if result.VideoPath != "" {
+		if result != nil && result.VideoPath != "" {
 			run.VideoURL = result.VideoPath
 			run.VideoStatus = "completed"
-			run.VideoDuration = 5.0 // Approximated for MVP
 		}
-		s.events.Emit(run.ID, "assertion_passed", "running", "Real execution completed successfully", nil)
-		s.events.Emit(run.ID, "run_completed", "done", "Run completed successfully", nil)
+		if result == nil || result.Failed > 0 || len(result.GuardViolations) > 0 {
+			run.State = agent.StateFailed
+			if result != nil && len(result.Failures) > 0 {
+				run.Error = result.Failures[0].Message
+			}
+			s.events.Emit(run.ID, "run_failed", "failed", "Run failed with assertion or guard violations", nil)
+		} else {
+			run.State = agent.StateDone
+			s.events.Emit(run.ID, "assertion_passed", "running", "Real execution completed successfully", nil)
+			s.events.Emit(run.ID, "run_completed", "done", "Run completed successfully", nil)
+		}
 	}
 
 	s.store.UpdateRun(ctx, run)
@@ -2285,14 +2340,223 @@ func (s *Server) handleGetAPILogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	
-	// Try reading api_logs from artifacts directory if the agent created them
-	// Otherwise return empty to avoid breaking the frontend
-	
+	var logs interface{} = []interface{}{}
+	if run.RunResult != nil && len(run.RunResult.APILogs) > 0 {
+		logs = run.RunResult.APILogs
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"run_id": run.ID,
-		"logs": []interface{}{}, // Placeholder for actual api log structure
+		"logs":   logs,
 	})
+}
+
+func (s *Server) executeApprovedTestCaseNative(ctx context.Context, run *agent.TestRun, tc *planning.TestCase) {
+	run.State = agent.StateRunning
+	run.UpdatedAt = time.Now()
+	_ = s.store.UpdateRun(ctx, run)
+	s.events.Emit(run.ID, "run_started", "running", "Running approved test case via Native Lite Runner", map[string]string{"test_case_id": tc.ID})
+
+	execCtx := execution.NewContext(s.events, s.recordings, s.visuals)
+	artDir := filepath.Join(s.cfg.ArtifactsDir, run.ID, "artifacts")
+	runner := agent.NewNativePlaywrightRunner(agent.PlaywrightOptions{
+		Headless:     s.cfg.Headless,
+		ChromePath:   s.cfg.ChromePath,
+		ArtifactsDir: artDir,
+		StrictMode:   true,
+	})
+	runner.SetExecContext(execCtx, run.ID)
+	result, err := runner.Run(ctx, run.TestFiles, run.ProjectPath)
+
+	now := time.Now()
+	run.FinishedAt = &now
+	run.UpdatedAt = now
+	if err != nil || result == nil || result.Failed > 0 {
+		run.State = agent.StateFailed
+		if err != nil {
+			run.Error = err.Error()
+		} else if result != nil && len(result.Failures) > 0 {
+			run.Error = result.Failures[0].Message
+		}
+		run.RunResult = result
+		s.events.Emit(run.ID, "run_failed", "failed", "Native execution failed: "+run.Error, map[string]string{"test_case_id": tc.ID})
+	} else {
+		run.State = agent.StateDone
+		run.RunResult = result
+		s.events.Emit(run.ID, "run_completed", "done", "Native execution completed", map[string]string{"test_case_id": tc.ID})
+	}
+	_ = s.store.UpdateRun(ctx, run)
+}
+
+func (s *Server) handleRunDeterministicSpec(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SpecPath    string `json:"spec_path"`
+		Project     string `json:"project"`
+		CaseID      string `json:"case_id"`
+		Module      string `json:"module"`
+		Tag         string `json:"tag"`
+		YAML        string `json:"yaml"`
+		BaseURL     string `json:"base_url"`
+		Headed      bool   `json:"headed"`
+		UATMode     bool   `json:"uat_mode"`
+		Video       bool   `json:"video"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid body", http.StatusBadRequest)
+		return
+	}
+
+	var proj *spec.ProjectConfig
+	var cases []*spec.TestCaseSpec
+	var err error
+
+	switch {
+	case strings.TrimSpace(req.YAML) != "":
+		var tc spec.TestCaseSpec
+		if err := yaml.Unmarshal([]byte(req.YAML), &tc); err != nil {
+			http.Error(w, "invalid yaml: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if tc.Type == "" {
+			if len(tc.Requests) > 0 {
+				tc.Type = "api"
+			} else {
+				tc.Type = "ui"
+			}
+		}
+		proj = spec.DefaultProjectConfig("inline", req.BaseURL)
+		cases = []*spec.TestCaseSpec{&tc}
+	case req.SpecPath != "":
+		cases, proj, err = spec.LoadCaseFile(req.SpecPath)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.CaseID != "" {
+			cases = spec.FilterCases(cases, req.CaseID, "", "", "")
+		}
+	case req.Project != "":
+		projDir := req.Project
+		if _, stErr := os.Stat(projDir); stErr != nil {
+			projDir = filepath.Join(s.cfg.SpecsDir, req.Project)
+		}
+		proj, err = spec.LoadProject(projDir)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		all, err := spec.DiscoverCases(proj.Dir)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		cases = spec.FilterCases(all, req.CaseID, req.Module, req.Tag, "")
+	default:
+		http.Error(w, "provide spec_path, project, or yaml", http.StatusBadRequest)
+		return
+	}
+
+	if len(cases) == 0 {
+		http.Error(w, "no matching cases found", http.StatusBadRequest)
+		return
+	}
+	if req.BaseURL != "" {
+		proj.BaseURL = req.BaseURL
+	}
+
+	run := &agent.TestRun{
+		ID:          uuid.New().String(),
+		ProjectPath: proj.BaseURL,
+		Mode:        "deterministic",
+		State:       agent.StateRunning,
+		CreatedAt:   time.Now(),
+		UpdatedAt:   time.Now(),
+	}
+	if err := s.store.CreateRun(r.Context(), run); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	go func() {
+		ctx := context.Background()
+		execCtx := execution.NewContext(s.events, s.recordings, s.visuals)
+		artDir := filepath.Join(s.cfg.ArtifactsDir, run.ID, "artifacts")
+		combined := &agent.RunResult{Failures: []agent.Failure{}}
+
+		var uiCases, apiCases []*spec.TestCaseSpec
+		for _, c := range cases {
+			if strings.EqualFold(c.Type, "api") {
+				apiCases = append(apiCases, c)
+			} else {
+				uiCases = append(uiCases, c)
+			}
+		}
+
+		var runErr error
+		if len(uiCases) > 0 {
+			r := agent.NewNativePlaywrightRunner(agent.PlaywrightOptions{
+				Headless:     !req.Headed && !req.UATMode,
+				UATMode:      req.UATMode,
+				RecordVideo:  req.Video,
+				ChromePath:   s.cfg.ChromePath,
+				ArtifactsDir: artDir,
+				StrictMode:   true,
+			})
+			r.SetExecContext(execCtx, run.ID)
+			res, err := r.RunSpecSuite(ctx, proj, uiCases)
+			if err != nil {
+				runErr = err
+			} else {
+				combined.Passed += res.Passed
+				combined.Failed += res.Failed
+				combined.Total += res.Total
+				combined.Failures = append(combined.Failures, res.Failures...)
+				combined.Cases = append(combined.Cases, res.Cases...)
+				combined.GuardViolations = append(combined.GuardViolations, res.GuardViolations...)
+				combined.Screenshots = append(combined.Screenshots, res.Screenshots...)
+			}
+		}
+		if len(apiCases) > 0 && runErr == nil {
+			ar := agent.NewNativeAPIRunner(agent.APIOptions{})
+			res, err := ar.RunSpecSuite(ctx, proj, apiCases)
+			if err != nil {
+				runErr = err
+			} else {
+				combined.Passed += res.Passed
+				combined.Failed += res.Failed
+				combined.Total += res.Total
+				combined.Failures = append(combined.Failures, res.Failures...)
+				combined.Cases = append(combined.Cases, res.Cases...)
+				combined.APILogs = append(combined.APILogs, res.APILogs...)
+				combined.GuardViolations = append(combined.GuardViolations, res.GuardViolations...)
+			}
+		}
+
+		now := time.Now()
+		run.FinishedAt = &now
+		run.UpdatedAt = now
+		run.RunResult = combined
+		if runErr != nil {
+			run.State = agent.StateFailed
+			run.Error = runErr.Error()
+			s.events.Emit(run.ID, "run_failed", "failed", run.Error, nil)
+		} else if combined.Failed > 0 || len(combined.GuardViolations) > 0 {
+			run.State = agent.StateFailed
+			if len(combined.Failures) > 0 {
+				run.Error = combined.Failures[0].Message
+			}
+			s.events.Emit(run.ID, "run_failed", "failed", "Deterministic run failed", nil)
+		} else {
+			run.State = agent.StateDone
+			s.events.Emit(run.ID, "run_completed", "done", "Deterministic run completed", nil)
+		}
+		_ = s.store.UpdateRun(ctx, run)
+	}()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	json.NewEncoder(w).Encode(map[string]string{"run_id": run.ID, "state": string(run.State)})
 }
 
 // handleCompare compares two runs and returns structured diff

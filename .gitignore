@@ -70,4 +70,10 @@ logs/
 *.cache
 
 # Documents
-planning/
+/planning/
+
+# Agent Test Lite
+reports/
+specs/**/.auth/
+*.webm
+*.zip

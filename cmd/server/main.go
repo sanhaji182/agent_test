@@ -19,7 +19,7 @@ func main() {
 	var store db.RunStore
 	var settingsStore *db.SettingsStore
 
-	if cfg.DatabaseURL != "" {
+	if cfg.Mode != "lite" && cfg.DatabaseURL != "" {
 		pgStore, err := db.NewStore(ctx, cfg.DatabaseURL)
 		if err != nil {
 			slog.Warn("db not available, using in-memory store", "error", err)
@@ -33,6 +33,7 @@ func main() {
 			settingsStore = db.NewSettingsStore(pgStore.Pool())
 		}
 	} else {
+		slog.Info("running in lite mode (in-memory + file-backed runstore, 0 Postgres required)")
 		store = db.NewMemoryStore()
 	}
 
@@ -42,7 +43,7 @@ func main() {
 	go runScheduler(srv)
 
 	addr := ":" + cfg.AppPort
-	slog.Info("starting server", "addr", addr)
+	slog.Info("starting server", "addr", addr, "mode", cfg.Mode)
 	if err := http.ListenAndServe(addr, srv); err != nil {
 		slog.Error("server failed", "error", err)
 		os.Exit(1)
