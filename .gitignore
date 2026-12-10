@@ -77,3 +77,9 @@ logs/
 # Claude Code / OMC
 .claude/
 .omc/
+
+# Agent Test Lite
+reports/
+specs/**/.auth/
+*.webm
+*.zip

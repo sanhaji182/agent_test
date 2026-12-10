@@ -25,6 +25,7 @@ import (
 	"github.com/go-go-golems/gotest-agent/internal/project"
 	"github.com/go-go-golems/gotest-agent/internal/recordings"
 	"github.com/go-go-golems/gotest-agent/internal/release"
+	"github.com/go-go-golems/gotest-agent/internal/runstore"
 	"github.com/go-go-golems/gotest-agent/internal/schedule"
 	"github.com/go-go-golems/gotest-agent/internal/steel"
 	"github.com/go-go-golems/gotest-agent/internal/tracing"
@@ -66,6 +67,8 @@ type Server struct {
 	cancelsMu     sync.RWMutex
 	metrics       *appmetrics.Metrics                 // Prometheus-format application metrics
 	aiClientFn    func(ctx context.Context) ai.Client // test hook for drift generation; nil uses aiClient
+	liteRunStore  *runstore.Store
+	webuiHandler  http.Handler
 }
 
 func NewServer(cfg *config.Config, store db.RunStore, settingsStore *db.SettingsStore) *Server {
@@ -156,6 +159,7 @@ func NewServer(cfg *config.Config, store db.RunStore, settingsStore *db.Settings
 	// Password default memakai API_KEY; bisa diganti lewat manajemen user.
 	s.userStore.SeedDefaultAdmin("admin@gotest.local", cfg.APIKey, "Administrator")
 	s.keyStore.SeedDefaultKey()
+	s.initLiteSupport()
 	s.routes()
 	return s
 }
@@ -287,6 +291,8 @@ func (s *Server) routes() {
 	s.router.Route("/api/v1", func(r chi.Router) {
 		r.Use(s.apiKeyAuth)
 		r.Use(bodyLimitMiddleware(1 << 20)) // 1 MiB body limit
+		// Deterministic offline spec runner
+		r.Post("/specs/run", s.handleRunDeterministicSpec)
 		// Projects
 		r.Post("/projects", s.handleCreateProject)
 		r.Get("/projects", s.handleListProjects)
@@ -323,6 +329,7 @@ func (s *Server) routes() {
 		r.Post("/runs/{id}/cancel", s.handleCancelRun)
 		r.Get("/runs/{id}/stream", s.handleSSEStream)
 		r.Get("/runs/{id}/events", s.handleGetEvents)
+		r.Get("/runs/{id}/api-logs", s.handleGetAPILogs)
 		r.Get("/runs/{id}/report", s.handleReport)
 		r.Post("/runs/{id}/analyze-failure", s.handleAnalyzeFailure)
 		r.Get("/runs/{id}/compare/{otherId}", s.handleCompare)
@@ -490,6 +497,15 @@ func (s *Server) routes() {
 		r.Handle("/videos/*", http.StripPrefix("/videos/", http.FileServer(http.Dir("/data/videos"))))
 		r.Handle("/screenshots/*", http.StripPrefix("/screenshots/", http.FileServer(http.Dir("/data/screenshots"))))
 	})
+
+	// Mount Embedded Modern QA Studio UI when initialized
+	if s.webuiHandler != nil {
+		s.router.Handle("/api/lite/*", s.webuiHandler)
+		s.router.Handle("/assets/*", s.webuiHandler)
+		s.router.Get("/", func(w http.ResponseWriter, r *http.Request) {
+			s.webuiHandler.ServeHTTP(w, r)
+		})
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {

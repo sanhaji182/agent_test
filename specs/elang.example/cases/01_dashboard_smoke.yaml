@@ -1,0 +1,10 @@
+id: elang_dashboard_smoke
+name: "E-Lang Smoke: Login multi-step + Dashboard bebas error DataTables/console/500"
+module: dashboard
+type: ui
+tags: [smoke, uat]
+auth_profile: operator_satker
+expected_result: "Dashboard terbuka tanpa popup warning DataTables, 0 console error, 0 HTTP >= 400, 0 CRITICAL log baru."
+steps:
+  - { name: "Buka Dashboard", action: goto, url: "/dashboard", capture: true }
+  - { name: "Pastikan DOM bersih dari error PHP/SQL", action: assert_no_dom_errors }

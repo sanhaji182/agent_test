@@ -1,0 +1,53 @@
+cases:
+  - id: elang_ep2027_estafet_multi_role
+    name: "Alur 2027 (EP_POKJA_1): Estafet Multi-Role PPK -> Monev -> BPPBJ (EP3) -> UPPBJ (EP11) -> TU UPPBJ -> Pokja (EP11) -> Auditor (EP13)"
+    module: alur_2027
+    type: ui
+    tags: [alur-2027, multi-role, estafet, uat, readonly]
+    auth_profile: ppk_satker
+    expected_result: "Estafet layar pengadaan Alur 2027 lintas role utama (PPK -> Ka. Subbid M&E -> Ka. BPPBJ EP3 -> Ka. UPPBJ EP11 -> Ka. TU UPPBJ -> Pokja EP11 -> Auditor EP13) render bersih tanpa alert DataTables, JS error, atau HTTP >= 400."
+    steps:
+      - { name: "PPK membuka daftar pengadaan /ppk/pengadaan", action: goto, url: "/ppk/pengadaan" }
+      - { name: "Pastikan tabel pengadaan PPK tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan layar PPK bebas error", action: assert_no_dom_errors }
+      - { name: "Estafet sesi ke Ka. Subbid M&E (kamanev)", action: switch_auth, profile: kamanev }
+      - { name: "Ka. Subbid M&E membuka daftar pengadaan /evaluasi/pengadaan", action: goto, url: "/evaluasi/pengadaan" }
+      - { name: "Pastikan tabel pengadaan M&E tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan layar M&E bebas error", action: assert_no_dom_errors }
+      - { name: "Estafet sesi ke Ka. BPPBJ (kabppbj)", action: switch_auth, profile: kabppbj }
+      - { name: "Ka. BPPBJ membuka surat paket EP3 (LG1BUJBXEVZASC9MFQE9DYWBFGRWX1TM)", action: goto, url: "/bppbj/pengadaan/surat/${ELANG_EP3_KODE:-LG1BUJBXEVZASC9MFQE9DYWBFGRWX1TM}" }
+      - { name: "Pastikan kartu DATA RUP tampil", action: assert_text, selector: "body", contains: "DATA RUP" }
+      - { name: "Pastikan form tahapan keputusan BPPBJ tampil", action: assert_visible, selector: "#formTahapan" }
+      - { name: "Pastikan layar BPPBJ bebas error", action: assert_no_dom_errors }
+      - { name: "Estafet sesi ke Ka. UPPBJ Balaikota (kauppbj)", action: switch_auth, profile: kauppbj }
+      - { name: "Ka. UPPBJ membuka penentuan Pokja paket EP11 (IUSWEDZUKPVJYVVZIDDI2VM7SRJ1JUVN)", action: goto, url: "/uppbj/pengadaan/pokja/${ELANG_EP11_KODE:-IUSWEDZUKPVJYVVZIDDI2VM7SRJ1JUVN}" }
+      - { name: "Pastikan kartu DATA RUP tampil di UPPBJ", action: assert_text, selector: "body", contains: "DATA RUP" }
+      - { name: "Pastikan layar UPPBJ bebas error", action: assert_no_dom_errors }
+      - { name: "Estafet sesi ke Ka. TU UPPBJ Balaikota (katuuppbj)", action: switch_auth, profile: katuuppbj }
+      - { name: "Ka. TU UPPBJ membuka daftar surat tugas /uppbj/pengadaan/tu", action: goto, url: "/uppbj/pengadaan/tu" }
+      - { name: "Pastikan tabel TU UPPBJ tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan layar TU UPPBJ bebas error", action: assert_no_dom_errors }
+      - { name: "Estafet sesi ke Anggota Pokja BK 1 (200000)", action: switch_auth, profile: pokja }
+      - { name: "Pokja membuka reviu paket EP11 (IUSWEDZUKPVJYVVZIDDI2VM7SRJ1JUVN)", action: goto, url: "/pokja/pengadaan/reviu/${ELANG_EP11_KODE:-IUSWEDZUKPVJYVVZIDDI2VM7SRJ1JUVN}" }
+      - { name: "Pastikan kartu REVIU PENGADAAN tampil", action: assert_text, selector: "body", contains: "REVIU PENGADAAN" }
+      - { name: "Pastikan layar Pokja reviu bebas error", action: assert_no_dom_errors }
+      - { name: "Estafet sesi ke Auditor (baca-saja)", action: switch_auth, profile: auditor }
+      - { name: "Auditor membuka reviu paket EP13 (WJILMQU0SCMUMN99PSDXFMLSHDECGV2E)", action: goto, url: "/auditor/pengadaan/reviu/${ELANG_EP13_KODE:-WJILMQU0SCMUMN99PSDXFMLSHDECGV2E}" }
+      - { name: "Pastikan layar audit reviu tampil bersih", action: assert_text, selector: "body", contains: "REVIU PENGADAAN" }
+      - { name: "Pastikan layar Auditor bebas error", action: assert_no_dom_errors }
+
+  - id: elang_ep2027_isolasi_wilayah_pokja
+    name: "Alur 2027: Isolasi wilayah Jaksel (kauppbjjs) & grup Pokja lain (200010)"
+    module: alur_2027
+    type: ui
+    tags: [alur-2027, security, scope, readonly]
+    auth_profile: kauppbj_jaksel
+    expected_result: "Role di luar wilayah Balaikota / Pokja BK 1 dapat membuka daftar pengadaan masing-masing tanpa error maupun kebocoran paket."
+    steps:
+      - { name: "Ka. UPPBJ Jaksel membuka /uppbj/pengadaan", action: goto, url: "/uppbj/pengadaan" }
+      - { name: "Pastikan tabel UPPBJ Jaksel #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+      - { name: "Ganti sesi ke Pokja 200010 (Pokja Tes 2026)", action: switch_auth, profile: pokja_tes }
+      - { name: "Pokja 200010 membuka /pokja/pengadaan", action: goto, url: "/pokja/pengadaan" }
+      - { name: "Pastikan tabel Pokja 200010 #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }

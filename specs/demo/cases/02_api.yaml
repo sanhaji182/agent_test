@@ -1,0 +1,13 @@
+id: demo_api_health
+name: "Demo API: Health check endpoint"
+module: api
+type: api
+tags: [api, smoke, demo]
+expected_result: "Endpoint /health merespons HTTP 200."
+requests:
+  - name: "GET /health"
+    method: GET
+    url: "/health"
+    assert:
+      status: 200
+      max_latency_ms: 1500

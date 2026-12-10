@@ -1,0 +1,124 @@
+cases:
+  - id: elang_api_dasbor_unauth_401
+    name: "API Dasbor Guard: /dasbor/meta & /dasbor/data wajib kembalikan 401 tanpa sesi"
+    module: api
+    type: api
+    tags: [api, dasbor, security]
+    expected_result: "Endpoint JSON dasbor tidak pernah membocorkan data ke request anonim (HTTP 401)."
+    requests:
+      - name: "GET /dasbor/meta tanpa cookie sesi"
+        method: GET
+        url: "/dasbor/meta"
+        assert:
+          status: 401
+          json:
+            - { path: "ok", equals: false }
+      - name: "GET /dasbor/data tanpa cookie sesi"
+        method: GET
+        url: "/dasbor/data"
+        assert:
+          status: 401
+          json:
+            - { path: "ok", equals: false }
+
+  - id: elang_api_dasbor_super_admin_contract
+    name: "API Dasbor Contract: /dasbor/meta & /dasbor/data memakai sesi super_admin"
+    module: api
+    type: api
+    tags: [api, dasbor, contract]
+    expected_result: "Dengan cookie sesi dari .auth/super_admin.json, /dasbor/meta dan /dasbor/data mengembalikan HTTP 200 & cakupan 'semua'."
+    requests:
+      - name: "GET /dasbor/meta sebagai Super Admin"
+        method: GET
+        url: "/dasbor/meta"
+        auth:
+          type: cookie_file
+          storage_state_path: ".auth/super_admin.json"
+        assert:
+          status: 200
+          max_latency_ms: 5000
+          json:
+            - { path: "ok", equals: true }
+            - { path: "role.kode", equals: "super_admin" }
+            - { path: "role.cakupan", equals: "semua" }
+            - { path: "izin", len_gte: 1 }
+            - { path: "tahun_tersedia", len_gte: 1 }
+      - name: "GET /dasbor/data sebagai Super Admin"
+        method: GET
+        url: "/dasbor/data"
+        auth:
+          type: cookie_file
+          storage_state_path: ".auth/super_admin.json"
+        assert:
+          status: 200
+          max_latency_ms: 5000
+          json:
+            - { path: "ok", equals: true }
+
+  - id: elang_api_dasbor_scope_isolation_contract
+    name: "API Dasbor Lapis 2: Validasi isolasi role.cakupan lintas role"
+    module: api
+    type: api
+    tags: [api, dasbor, scope, security]
+    expected_result: "Server /dasbor/meta mengunci mode cakupan per role (wilayah/satker/pokja/pejabat/auditor) sesuai Config\\DasborWidget."
+    requests:
+      - name: "Cakupan Ka. UPPBJ = wilayah"
+        method: GET
+        url: "/dasbor/meta"
+        auth:
+          type: cookie_file
+          storage_state_path: ".auth/kauppbj.json"
+        assert:
+          status: 200
+          json:
+            - { path: "ok", equals: true }
+            - { path: "role.kode", equals: "ka_uppbj" }
+            - { path: "role.cakupan", equals: "wilayah" }
+      - name: "Cakupan PPK = satker"
+        method: GET
+        url: "/dasbor/meta"
+        auth:
+          type: cookie_file
+          storage_state_path: ".auth/ppk_satker.json"
+        assert:
+          status: 200
+          json:
+            - { path: "ok", equals: true }
+            - { path: "role.kode", equals: "ppk" }
+            - { path: "role.cakupan", equals: "satker" }
+      - name: "Cakupan Anggota Pokja = pokja"
+        method: GET
+        url: "/dasbor/meta"
+        auth:
+          type: cookie_file
+          storage_state_path: ".auth/pokja.json"
+        assert:
+          status: 200
+          json:
+            - { path: "ok", equals: true }
+            - { path: "role.kode", equals: "pokja" }
+            - { path: "role.cakupan", equals: "pokja" }
+      - name: "Cakupan Pejabat Pengadaan = pejabat"
+        method: GET
+        url: "/dasbor/meta"
+        auth:
+          type: cookie_file
+          storage_state_path: ".auth/pp_balaikota.json"
+        assert:
+          status: 200
+          json:
+            - { path: "ok", equals: true }
+            - { path: "role.kode", equals: "pejabat_pengadaan" }
+            - { path: "role.cakupan", equals: "pejabat" }
+      - name: "Cakupan Auditor = auditor"
+        method: GET
+        url: "/dasbor/meta"
+        auth:
+          type: cookie_file
+          storage_state_path: ".auth/auditor.json"
+        assert:
+          status: 200
+          json:
+            - { path: "ok", equals: true }
+            - { path: "role.kode", equals: "auditor" }
+            - { path: "role.cakupan", equals: "auditor" }

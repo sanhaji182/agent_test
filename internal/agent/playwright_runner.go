@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-go-golems/gotest-agent/internal/browser"
+	"github.com/go-go-golems/gotest-agent/internal/execution"
 	"github.com/playwright-community/playwright-go"
 )
 
@@ -31,7 +32,11 @@ type PlaywrightRunner struct {
 	// recorder). Saat aktif, aksi interaksi menunggu elemen terlihat dulu
 	// (best-effort) supaya replay tahan terhadap halaman yang lambat — mirip
 	// smart-wait Katalon — tanpa mengubah perilaku run AI biasa.
-	ReplayMode bool
+	ReplayMode   bool
+	nativeWorker bool
+	opts         PlaywrightOptions
+	exec         *execution.Context
+	runID        string
 }
 
 // ViewportPreset defines browser viewport dimensions for responsive testing.
@@ -105,6 +110,9 @@ type BrowserAction struct {
 }
 
 func (r *PlaywrightRunner) Run(ctx context.Context, testFiles []TestFile, projectURL string) (*RunResult, error) {
+	if r.nativeWorker {
+		return r.runNativeTestFiles(ctx, testFiles, projectURL)
+	}
 	// Ensure the screenshot directory exists so failure/step screenshots can be
 	// written (Playwright errors with "no such file or directory" otherwise).
 	if r.ScreenshotDir != "" {

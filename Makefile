@@ -1,12 +1,28 @@
-.PHONY: build dev mcp tidy clean up down logs rebuild smoke-test ps test test-short test-e2e vet fmt lint install-driver
+.PHONY: build build-cli ui setup-driver doctor test test-short test-e2e test-lite-e2e vet fmt lint install-driver dev dev-lite mcp tidy clean up down logs rebuild smoke-test ps
 
 # --- Local Development ---
 build:
+	go build -o bin/gotest-agent ./cmd/gotest-agent
 	go build -o bin/server ./cmd/server
 	go build -o bin/mcp ./cmd/mcp
 
+build-cli:
+	go build -o bin/gotest-agent ./cmd/gotest-agent
+
+ui: build-cli
+	./bin/gotest-agent ui --port 8090
+
+setup-driver: build-cli
+	./bin/gotest-agent setup-driver
+
+doctor: build-cli
+	./bin/gotest-agent doctor
+
 dev:
 	go run ./cmd/server
+
+dev-lite:
+	GOTEST_MODE=lite go run ./cmd/server
 
 mcp:
 	go run ./cmd/mcp
@@ -28,6 +44,9 @@ test-e2e:
 	@echo "Requires .e2e-enable + .env at repo root"
 	go test ./internal/api/ -run TestE2E_ProductSmoke -v -timeout 10m -count=1
 
+test-lite-e2e:
+	go test -v ./internal/agent -run 'TestDoctorLocalChrome|TestAPIRunner|TestPlaywrightE2E|TestElangSpecSuite'
+
 vet:
 	go vet ./...
 
@@ -41,7 +60,7 @@ lint: vet fmt
 install-driver:
 	bash scripts/install-playwright-driver.sh
 
-# --- Docker Compose ---
+# --- Docker Compose (Legacy Full-Stack) ---
 up:
 	docker compose up -d
 

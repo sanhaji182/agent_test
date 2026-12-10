@@ -24,6 +24,7 @@ const (
 	TestStarted         EventType = "test_started"
 	StepStarted         EventType = "step_started"
 	StepCompleted       EventType = "step_completed"
+	CaseCompleted       EventType = "case_completed"
 	ScreenshotCaptured  EventType = "screenshot_captured"
 	AssertionPassed     EventType = "assertion_passed"
 	AssertionFailed     EventType = "assertion_failed"

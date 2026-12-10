@@ -79,7 +79,12 @@ type RunResult struct {
 	// Screenshots adalah daftar URL screenshot yang diambil selama eksekusi
 	// (satu per step). Di-set oleh runner; dipakai agent untuk mengisi
 	// run.Screenshots dan mencatat visual artifacts.
-	Screenshots []string `json:"screenshots,omitempty"`
+	Screenshots     []string         `json:"screenshots,omitempty"`
+	Cases           []CaseResult     `json:"cases,omitempty"`
+	GuardViolations []GuardViolation `json:"guard_violations,omitempty"`
+	APILogs         []APILogEntry    `json:"api_logs,omitempty"`
+	TracePath       string           `json:"trace_path,omitempty"`
+	ReportPath      string           `json:"report_path,omitempty"`
 }
 
 // Failure menyimpan detail test yang gagal
@@ -88,6 +93,10 @@ type Failure struct {
 	Message    string `json:"message"`
 	Screenshot string `json:"screenshot_url,omitempty"`
 	DurationMs int64  `json:"duration_ms,omitempty"` // Time spent on this action before failure
+	Category   string `json:"category,omitempty"`
+	StepIndex  int    `json:"step_index,omitempty"`
+	StepName   string `json:"step_name,omitempty"`
+	URL        string `json:"url,omitempty"`
 }
 
 // TestRun adalah objek utama yang merepresentasikan satu sesi pengujian

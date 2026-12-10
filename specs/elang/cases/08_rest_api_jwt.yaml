@@ -1,0 +1,62 @@
+id: elang_api_v1_jwt_services
+name: "REST API v1 JWT: Guard 401, login JWT, data_elang & riwayat_pengadaan"
+module: api
+type: api
+tags: [api, jwt, services, security]
+expected_result: "Endpoint /api/v1/services/* menolak request tanpa Bearer JWT (401), dan sukses mengembalikan JSON setelah POST /api/v1/login."
+requests:
+  - name: "Tolak akses /api/v1/services/data_elang tanpa token"
+    method: GET
+    url: "/api/v1/services/data_elang"
+    query:
+      tahun_anggaran: "2026"
+    assert:
+      status: 401
+
+  - name: "Login API /api/v1/login untuk memperoleh JWT"
+    method: POST
+    url: "/api/v1/login"
+    headers:
+      X-Requested-With: "XMLHttpRequest"
+    json_body:
+      username: "${ELANG_API_USER:-timmonev}"
+      password: "${ELANG_API_PASS:-password}"
+    extract:
+      jwt_token:
+        from: json
+        path: token
+    assert:
+      status: 200
+      json:
+        - { path: "token", not_empty: true }
+
+  - name: "Akses /api/v1/services/data_elang dengan Bearer JWT"
+    method: GET
+    url: "/api/v1/services/data_elang"
+    query:
+      tahun_anggaran: "2026"
+    auth:
+      type: bearer
+      token: "{{jwt_token}}"
+    assert:
+      status: 200
+      max_latency_ms: 5000
+      json:
+        - { path: "message", equals: "Sukses" }
+        - { path: "data", exists: true }
+
+  - name: "Akses /api/v1/services/riwayat_pengadaan dengan Bearer JWT"
+    method: GET
+    url: "/api/v1/services/riwayat_pengadaan"
+    query:
+      tahun_anggaran: "2026"
+      limit: "5"
+    auth:
+      type: bearer
+      token: "{{jwt_token}}"
+    assert:
+      status: 200
+      max_latency_ms: 5000
+      json:
+        - { path: "message", equals: "Sukses" }
+        - { path: "data", exists: true }

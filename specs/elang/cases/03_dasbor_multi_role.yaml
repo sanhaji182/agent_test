@@ -1,0 +1,204 @@
+cases:
+  - id: elang_dasbor_super_admin
+    name: "Dasbor Multi-Role (Super Admin): KPI, Jalur Switch & Drilldown Modal"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, anti-regresi]
+    auth_profile: super_admin
+    expected_result: "Dasbor /dasbor memuat metadata & KPI global, modal drilldown terbuka dan dapat ditutup, serta switch jalur berjalan tanpa error."
+    steps:
+      - { name: "Buka /dasbor", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan judul Dasbor Pengadaan tampil", action: assert_text, selector: "#dsbJudul", contains: "Dasbor Pengadaan" }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan switcher jalur tampil", action: assert_visible, selector: "#dsbJalur" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Klik kartu KPI pertama untuk drilldown", action: click, selector: ".dsb-kpi.bisa-klik" }
+      - { name: "Pastikan modal drilldown terbuka", action: assert_visible, selector: "#dsbModal" }
+      - { name: "Pastikan isi modal drilldown tampil", action: assert_visible, selector: "#dsbModalIsi" }
+      - { name: "Tutup modal drilldown", action: click, selector: "#dsbModalTutup" }
+      - { name: "Pastikan modal drilldown tertutup", action: assert_hidden, selector: "#dsbModal" }
+      - { name: "Pindah ke tab jalur kedua jika tersedia", action: click_if_visible, selector: "#dsbJalur button:nth-child(2)", timeout_ms: 1500 }
+      - { name: "Pastikan grid widget tetap tampil", action: assert_visible, selector: "#dsbGrid" }
+      - { name: "Pastikan bebas error DOM/DataTables", action: assert_no_dom_errors }
+
+  - id: elang_dasbor_admin_scope
+    name: "Dasbor Multi-Role (Admin): Cakupan penuh semua wilayah"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, scope]
+    auth_profile: admin
+    expected_result: "Admin dapat membuka /dasbor dengan badge cakupan dan KPI ter-render tanpa error."
+    steps:
+      - { name: "Buka /dasbor sebagai Admin", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_dasbor_ka_bppbj_scope
+    name: "Dasbor Multi-Role (Ka. BPPBJ): Tampilan final v3 & cakupan semua"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, scope]
+    auth_profile: kabppbj
+    expected_result: "Ka. BPPBJ dapat membuka /dasbor dengan layout final v3 dan KPI tanpa error."
+    steps:
+      - { name: "Buka /dasbor sebagai Ka. BPPBJ", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_dasbor_tim_monev_scope
+    name: "Dasbor Multi-Role (Tim Monev): Monitoring semua wilayah"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, scope]
+    auth_profile: tim_monev
+    expected_result: "Tim Monev dapat membuka /dasbor dengan badge cakupan dan KPI tanpa error."
+    steps:
+      - { name: "Buka /dasbor sebagai Tim Monev", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_dasbor_ppk_scope
+    name: "Dasbor Multi-Role (PPK Satker): Isolasi cakupan paket PPK"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, scope]
+    auth_profile: ppk_satker
+    expected_result: "PPK yang sudah membuka akses satker dapat melihat /dasbor dengan cakupan PPK tanpa error."
+    steps:
+      - { name: "Buka /dasbor sebagai PPK", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_dasbor_kasubbid_monev_scope
+    name: "Dasbor Multi-Role (Ka. Subbid M&E): Cakupan pengawasan semua"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, scope]
+    auth_profile: kamanev
+    expected_result: "Ka. Subbidang P&E dapat membuka /dasbor dengan KPI ter-render tanpa error."
+    steps:
+      - { name: "Buka /dasbor sebagai Ka. Subbid M&E", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_dasbor_ka_uppbj_scope
+    name: "Dasbor Multi-Role (Ka. UPPBJ): Isolasi cakupan wilayah UPPBJ"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, scope]
+    auth_profile: kauppbj
+    expected_result: "Ka. UPPBJ dapat membuka /dasbor dengan badge cakupan wilayah dan KPI ter-render tanpa error."
+    steps:
+      - { name: "Buka /dasbor sebagai Ka. UPPBJ", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_dasbor_ka_tu_uppbj_scope
+    name: "Dasbor Multi-Role (Ka. TU UPPBJ): Isolasi cakupan wilayah TU UPPBJ"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, scope]
+    auth_profile: katuuppbj
+    expected_result: "Ka. TU UPPBJ dapat membuka /dasbor dengan cakupan wilayah tanpa error."
+    steps:
+      - { name: "Buka /dasbor sebagai Ka. TU UPPBJ", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_dasbor_pokja_scope
+    name: "Dasbor Multi-Role (Anggota Pokja): Isolasi cakupan grup Pokja"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, scope]
+    auth_profile: pokja
+    expected_result: "Anggota Pokja dapat membuka /dasbor dengan cakupan grup Pokja tanpa error."
+    steps:
+      - { name: "Buka /dasbor sebagai Anggota Pokja", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_dasbor_support_lainnya_scope
+    name: "Dasbor Multi-Role (Support / Fallback Lainnya): Cakupan diri sendiri"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, scope]
+    auth_profile: support
+    expected_result: "Role Support yang terpetakan ke preset 'lainnya' tetap merender /dasbor dengan cakupan diri tanpa error."
+    steps:
+      - { name: "Buka /dasbor sebagai Support", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_dasbor_monev_uppbj_scope
+    name: "Dasbor Multi-Role (Monev Ka. UPPBJ): Isolasi cakupan wilayah Monev UPPBJ"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, scope]
+    auth_profile: monev_uppbj
+    expected_result: "Monev Ka. UPPBJ dapat membuka /dasbor dengan cakupan wilayah tanpa error."
+    steps:
+      - { name: "Buka /dasbor sebagai Monev Ka. UPPBJ", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_dasbor_pejabat_pengadaan_scope
+    name: "Dasbor Multi-Role (Pejabat Pengadaan): Isolasi cakupan penugasan PP"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, scope]
+    auth_profile: pp_balaikota
+    expected_result: "Pejabat Pengadaan dapat membuka /dasbor dengan cakupan penugasan PP tanpa error."
+    steps:
+      - { name: "Buka /dasbor sebagai Pejabat Pengadaan", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_dasbor_auditor_scope
+    name: "Dasbor Multi-Role (Auditor): Tampilan read-only audit"
+    module: dasbor
+    type: ui
+    tags: [dasbor, uat, multi-role, scope]
+    auth_profile: auditor
+    expected_result: "Auditor dapat membuka /dasbor dengan cakupan penugasan audit dan KPI tanpa error."
+    steps:
+      - { name: "Buka /dasbor sebagai Auditor", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan kartu status loading tersembunyi", action: assert_hidden, selector: "#dsbStatus" }
+      - { name: "Minimal 1 KPI card ter-render", action: assert_count, selector: ".dsb-kpi", min_count: 1 }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }

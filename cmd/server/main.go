@@ -20,7 +20,7 @@ import (
 func main() {
 	cfg := config.Load()
 
-	if cfg.AppEnv != "development" && cfg.APIKey == "" {
+	if cfg.AppEnv != "development" && cfg.Mode != "lite" && cfg.APIKey == "" {
 		slog.Error("API_KEY is required in production mode (set APP_ENV=development to bypass)")
 		os.Exit(1)
 	}
@@ -44,7 +44,7 @@ func main() {
 	var store db.RunStore
 	var settingsStore *db.SettingsStore
 
-	if cfg.DatabaseURL != "" {
+	if cfg.Mode != "lite" && cfg.DatabaseURL != "" {
 		pgStore, err := db.NewStore(ctx, cfg.DatabaseURL)
 		if err != nil {
 			slog.Warn("db not available, using in-memory store", "error", err)
@@ -58,6 +58,7 @@ func main() {
 			settingsStore = db.NewSettingsStore(pgStore.Pool())
 		}
 	} else {
+		slog.Info("running in lite mode (in-memory + file-backed runstore, 0 Postgres required)")
 		store = db.NewMemoryStore()
 	}
 

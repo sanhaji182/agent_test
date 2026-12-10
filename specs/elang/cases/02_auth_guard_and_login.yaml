@@ -1,0 +1,30 @@
+cases:
+  - id: elang_auth_unauthenticated_redirect
+    name: "Auth Guard: Akses halaman terproteksi tanpa login diarahkan ke /login"
+    module: auth
+    type: ui
+    tags: [auth, security, smoke]
+    expected_result: "Akses langsung ke /dasbor, /admin/dasbor_widget, dan /ppk/dasbor tanpa sesi mengarahkan browser ke form /login."
+    steps:
+      - { name: "Akses /dasbor tanpa login", action: goto, url: "/dasbor" }
+      - { name: "Pastikan redirect ke /login", action: assert_url, contains: "/login" }
+      - { name: "Pastikan input username tampil", action: assert_visible, selector: "input[name='username']" }
+      - { name: "Akses /admin/dasbor_widget tanpa login", action: goto, url: "/admin/dasbor_widget" }
+      - { name: "Pastikan redirect ke /login", action: assert_url, contains: "/login" }
+      - { name: "Akses /ppk/dasbor tanpa login", action: goto, url: "/ppk/dasbor" }
+      - { name: "Pastikan redirect ke /login", action: assert_url, contains: "/login" }
+
+  - id: elang_auth_login_page_render
+    name: "Auth UI: Form login render lengkap & modal popup dapat ditutup"
+    module: auth
+    type: ui
+    tags: [auth, smoke, ui]
+    expected_result: "Halaman /login menampilkan form username, password, dan tombol submit Login tanpa error."
+    steps:
+      - { name: "Buka /login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1500 }
+      - { name: "Pastikan input username tampil", action: assert_visible, selector: "input[name='username']" }
+      - { name: "Pastikan input password tampil", action: assert_visible, selector: "input[name='password']" }
+      - { name: "Pastikan tombol Login tampil", action: assert_visible, selector: "button[type='submit']" }
+      - { name: "Pastikan teks Login tampil", action: assert_text, selector: "button[type='submit']", contains: "Login" }
+      - { name: "Pastikan bebas pola error server", action: assert_no_dom_errors }
