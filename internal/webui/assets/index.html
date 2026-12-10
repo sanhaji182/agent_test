@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GoTest Studio — Native QA &amp; UAT Telemetry</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%2309090b'/%3E%3Cpath d='M13 4L6 13h6l-1 7 7-9h-6l1-7z' fill='%23fafafa'/%3E%3C/svg%3E" />
+  <script>
+    (function () {
+      try {
+        var s = localStorage.getItem('theme');
+        if (s !== 'light') {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {
+        document.documentElement.classList.add('dark');
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/assets/styles.css" />
+  <link rel="stylesheet" href="/assets/flow.css" />
+</head>
+<body>
+  <div id="app" class="shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <a href="#/overview" class="brand-link">
+          <div class="brand-badge" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          </div>
+          <span class="brand-name">GoTest</span>
+          <span class="brand-tag">STUDIO</span>
+        </a>
+      </div>
+
+      <div class="sidebar-cta-wrap">
+        <button id="btn-sidebar-cta" class="btn btn-primary btn-full">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
+          <span>+ New / Record Flow</span>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" id="sidebar-nav" aria-label="Primary Navigation">
+        <a href="#/overview" data-route="overview" class="nav-item active">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
+          <span>Overview</span>
+        </a>
+        <a href="#/tests" data-route="tests" class="nav-item">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
+          <span>Test Library</span>
+        </a>
+        <a href="#/flow" data-route="flow" class="nav-item">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="6" height="6" x="9" y="2" rx="1.5"/><rect width="6" height="6" x="3" y="16" rx="1.5"/><rect width="6" height="6" x="15" y="16" rx="1.5"/><path d="M12 8v4"/><path d="M6 16v-2a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v2"/></svg>
+          <span>Flow Builder</span>
+        </a>
+        <a href="#/suites" data-route="suites" class="nav-item">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>
+          <span>Test Suites</span>
+        </a>
+        <a href="#/runs" data-route="runs" class="nav-item">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="10 8 16 12 10 16 10 8"/></svg>
+          <span>Test Runs</span>
+        </a>
+        <a href="#/projects" data-route="projects" class="nav-item">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>
+          <span>Projects &amp; Roles</span>
+        </a>
+        <a href="#/recorder" data-route="recorder" class="nav-item">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
+          <span>Recorder</span>
+        </a>
+        <a href="#/doctor" data-route="doctor" class="nav-item">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
+          <span>System Status</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="engine-card">
+          <div class="engine-head">
+            <span class="engine-kicker">RUNTIME</span>
+            <span class="status-dot" id="sidebar-chrome-dot" title="Chrome status"></span>
+          </div>
+          <div class="engine-title">Lite Native Engine</div>
+          <div class="engine-sub" id="sidebar-chrome-label">Detecting local Chrome...</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace Column -->
+    <div class="main-col">
+      <div class="ambient-glow" aria-hidden="true"></div>
+
+      <!-- Frosted Glass Topbar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="select-shell select-shell-sm">
+            <span class="select-prefix">Project</span>
+            <select id="global-project-select" class="select-clean" aria-label="Active Project"></select>
+            <svg class="select-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </div>
+          <div class="live-pill" title="Live SSE telemetry stream">
+            <span class="live-dot" id="sse-dot"></span>
+            <span id="sse-label">Live</span>
+          </div>
+        </div>
+
+        <div class="topbar-center">
+          <button id="btn-cmdk" class="cmdk-trigger" type="button" title="Open Command Palette (⌘K)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <span>Search scenarios or run an action...</span>
+            <kbd class="kbd">⌘K</kbd>
+          </button>
+        </div>
+
+        <div class="topbar-right">
+          <a href="#/doctor" class="doctor-pill" id="topbar-doctor" title="View local Chrome & Playwright diagnostics">
+            <span class="doctor-dot" id="topbar-doctor-dot"></span>
+            <span id="topbar-doctor-text">Checking...</span>
+          </a>
+          <button id="btn-theme-toggle" class="icon-btn" title="Toggle Light/Dark theme" aria-label="Toggle theme"></button>
+        </div>
+      </header>
+
+      <!-- Main Scroll Canvas -->
+      <main class="main-scroll">
+        <div class="main-container" id="view-root">
+          <div class="skeleton-stack">
+            <div class="skeleton-bar" style="width: 30%; height: 28px;"></div>
+            <div class="skeleton-bar" style="width: 100%; height: 140px;"></div>
+            <div class="skeleton-bar" style="width: 85%; height: 80px;"></div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Raycast / Linear Command Palette Modal -->
+  <div id="cmdk-backdrop" class="cmdk-backdrop" style="display:none;">
+    <div id="cmdk-modal" class="cmdk-modal" role="dialog" aria-label="Command Palette">
+      <div class="cmdk-input-row">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="cmdk-input" type="text" placeholder="Type a command, page, or test ID..." autocomplete="off" />
+        <kbd class="kbd">ESC</kbd>
+      </div>
+      <div id="cmdk-list" class="cmdk-list"></div>
+      <div class="cmdk-foot">
+        <span>↑↓ navigate</span>
+        <span>↵ execute</span>
+        <span>esc close</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast-root" class="toast-root" style="display:none;"></div>
+
+  <!-- Glass Slide-Over Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop" style="display:none;"></div>
+  <aside id="drawer-panel" class="drawer-panel" style="display:none;" aria-label="Inspector Drawer"></aside>
+
+  <!-- Screenshot Lightbox -->
+  <div id="lightbox" class="lightbox" style="display:none;">
+    <img id="lightbox-img" src="" alt="Evidence Screenshot Preview" />
+  </div>
+
+  <!-- Viewport-level Flow Modals Host -->
+  <div id="flow-modal-host"></div>
+
+  <script src="/assets/flow.js"></script>
+  <script src="/assets/suites.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>
