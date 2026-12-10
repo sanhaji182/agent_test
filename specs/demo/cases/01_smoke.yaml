@@ -1,0 +1,9 @@
+id: demo_ui_smoke
+name: "Demo UI: Halaman login & form submit"
+module: auth
+type: ui
+tags: [smoke, demo]
+expected_result: "Halaman demo terbuka dan form dapat diisi tanpa error."
+steps:
+  - { name: "Buka halaman utama", action: goto, url: "/", capture: true }
+  - { name: "Cek elemen body", action: assert_visible, selector: "body" }

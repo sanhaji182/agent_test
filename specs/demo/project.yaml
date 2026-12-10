@@ -1,0 +1,20 @@
+name: demo-local
+base_url: http://127.0.0.1:9999
+
+safety:
+  allowed_hosts: ["localhost", "127.0.0.1"]
+  deny_hosts: ["10.15.36.191"]
+
+browser:
+  headless: true
+  timeout_ms: 8000
+  viewport: { width: 1280, height: 720 }
+
+guards:
+  fail_on_dialog: true
+  fail_on_console_error: true
+  fail_on_page_error: true
+  fail_on_http_error: true
+  http_error_min_status: 400
+  ignore_url_patterns: ["favicon.ico"]
+  fail_on_blank_page: true

@@ -1,0 +1,30 @@
+cases:
+  - id: elang_e2e_dasbor_widget_simpan_verifikasi_reset
+    name: "E2E Mutasi Admin: Simpan toggle dasbor_widget -> Cek Ka. BPPBJ -> Reset Default"
+    module: admin
+    type: ui
+    tags: [admin, dasbor, mutasi, multi-role, anti-regresi]
+    auth_profile: super_admin
+    expected_result: "Super Admin dapat toggle switch matriks ka_bppbj + kpi_masuk, POST /admin/dasbor_widget/simpan sukses tanpa HTTP 500/upsert error, Ka. BPPBJ membuka /dasbor tanpa error, lalu Reset mengembalikan ke default DB."
+    steps:
+      - { name: "Buka /admin/dasbor_widget sebagai Super Admin", action: goto, url: "/admin/dasbor_widget" }
+      - { name: "Pastikan tidak ada double-card AdminLTE membungkus .dsw", action: assert_count, selector: ".card-body .dsw", count: 0 }
+      - { name: "Pindah ke tab Matriks Lengkap", action: click, selector: "#dswModeTab button[data-mode='matriks']" }
+      - { name: "Pastikan tabel matriks tampil", action: assert_visible, selector: "#dswTabel" }
+      - { name: "Toggle switch Ka. BPPBJ - kpi_masuk", action: click, selector: "td[data-td-role='ka_bppbj'][data-td-kode='kpi_masuk'] label.custom-control-label" }
+      - { name: "Klik Simpan Pengaturan (POST /simpan)", action: click, selector: "#dswBtnSimpan" }
+      - { name: "Tunggu redirect kembali ke /admin/dasbor_widget", action: wait_for_url, contains: "/admin/dasbor_widget" }
+      - { name: "Pastikan ringkasan override atau notifikasi sukses tampil", action: assert_visible, selector: "#dswRingkasOverride" }
+      - { name: "Pastikan bebas error DOM/PHP/SQL pasca simpan", action: assert_no_dom_errors }
+      - { name: "Ganti sesi ke Ka. BPPBJ", action: switch_auth, profile: kabppbj }
+      - { name: "Buka /dasbor sebagai Ka. BPPBJ setelah perubahan widget", action: goto, url: "/dasbor" }
+      - { name: "Tunggu kartu KPI selesai dimuat", action: wait_for_selector, selector: ".dsb-kpi", timeout_ms: 12000 }
+      - { name: "Pastikan badge cakupan tampil", action: assert_visible, selector: "#dsbCakupan" }
+      - { name: "Pastikan bebas error DOM/console/HTTP", action: assert_no_dom_errors }
+      - { name: "Kembali ke sesi Super Admin untuk cleanup reset", action: switch_auth, profile: super_admin }
+      - { name: "Buka /admin/dasbor_widget untuk reset ke default", action: goto, url: "/admin/dasbor_widget" }
+      - { name: "Pilih role ka_bppbj pada form Reset", action: select, selector: "form[action*='admin/dasbor_widget/reset'] select[name='kode_role']", value: "ka_bppbj" }
+      - { name: "Siapkan konfirmasi dialog reset", action: expect_dialog, expect_dialog: { action: accept, message_contains: "Kembalikan pengaturan" } }
+      - { name: "Klik Reset ke Default", action: click, selector: "form[action*='admin/dasbor_widget/reset'] button[type='submit']" }
+      - { name: "Tunggu redirect selesai pasca reset", action: wait_for_url, contains: "/admin/dasbor_widget" }
+      - { name: "Pastikan halaman bebas error pasca reset", action: assert_no_dom_errors }

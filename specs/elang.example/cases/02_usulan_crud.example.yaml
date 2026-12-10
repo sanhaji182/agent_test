@@ -1,0 +1,14 @@
+id: elang_usulan_crud_example
+name: "E-Lang UAT Template: Halaman Usulan (Tambah + Reload + Verifikasi Data)"
+module: usulan
+type: ui
+tags: [uat, crud]
+auth_profile: operator_satker
+expected_result: "Data usulan baru tersimpan ke DB sandbox lokal dan tetap tampil setelah reload halaman."
+steps:
+  - { name: "Buka daftar Usulan", action: goto, url: "/usulan", capture: true }
+  - { name: "Klik tombol Tambah", action: click, selector: "button#btn-tambah" }
+  - { name: "Isi judul usulan uji", action: fill, selector: "input[name='judul']", value: "Usulan Uji UAT {{timestamp}}" }
+  - { name: "Klik Simpan", action: click, selector: "button#btn-simpan", capture: true }
+  - { name: "Reload halaman untuk verifikasi persistensi DB", action: reload }
+  - { name: "Verifikasi judul muncul di tabel", action: assert_text, selector: "table", contains: "Usulan Uji UAT" }

@@ -1,0 +1,154 @@
+cases:
+  - id: elang_evaluasi_pengadaan_list
+    name: "Workflow Role (Ka. Subbid M&E): Daftar paket /evaluasi/pengadaan"
+    module: workflow
+    type: ui
+    tags: [workflow, role-handoff, uat, readonly]
+    auth_profile: kamanev
+    expected_result: "Halaman /evaluasi/pengadaan memuat pemilih tahun #mySelect dan tabel #tablez (layout/index_tender.php) tanpa warning DataTables atau JS error."
+    steps:
+      - { name: "Buka /evaluasi/pengadaan", action: goto, url: "/evaluasi/pengadaan" }
+      - { name: "Pastikan tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+      - { name: "Pastikan pemilih tahun anggaran tampil", action: assert_visible, selector: "#mySelect" }
+      - { name: "Pastikan tabel pengadaan #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_bppbj_pengadaan_list
+    name: "Workflow Role (Ka. BPPBJ): Daftar paket /bppbj/pengadaan"
+    module: workflow
+    type: ui
+    tags: [workflow, role-handoff, uat, readonly]
+    auth_profile: kabppbj
+    expected_result: "Halaman /bppbj/pengadaan memuat #mySelect dan #tablez (layout/index_tender.php) tanpa error."
+    steps:
+      - { name: "Buka /bppbj/pengadaan", action: goto, url: "/bppbj/pengadaan" }
+      - { name: "Pastikan tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+      - { name: "Pastikan pemilih tahun anggaran tampil", action: assert_visible, selector: "#mySelect" }
+      - { name: "Pastikan tabel pengadaan #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_uppbj_pengadaan_list
+    name: "Workflow Role (Ka. UPPBJ Balaikota): Daftar paket wilayah /uppbj/pengadaan"
+    module: workflow
+    type: ui
+    tags: [workflow, role-handoff, uat, readonly]
+    auth_profile: kauppbj
+    expected_result: "Halaman /uppbj/pengadaan memuat #mySelect dan #tablez sesuai scope wilayah Balaikota."
+    steps:
+      - { name: "Buka /uppbj/pengadaan", action: goto, url: "/uppbj/pengadaan" }
+      - { name: "Pastikan tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+      - { name: "Pastikan pemilih tahun anggaran tampil", action: assert_visible, selector: "#mySelect" }
+      - { name: "Pastikan tabel pengadaan #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_uppbj_jaksel_pengadaan_list
+    name: "Workflow Role (Ka. UPPBJ Jaksel): Daftar paket wilayah /uppbj/pengadaan"
+    module: workflow
+    type: ui
+    tags: [workflow, role-handoff, scope, uat, readonly]
+    auth_profile: kauppbj_jaksel
+    expected_result: "Ka. UPPBJ Jaksel dapat membuka /uppbj/pengadaan sesuai isolasi wilayah Jaksel tanpa error."
+    steps:
+      - { name: "Buka /uppbj/pengadaan sebagai Ka. UPPBJ Jaksel", action: goto, url: "/uppbj/pengadaan" }
+      - { name: "Pastikan tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+      - { name: "Pastikan pemilih tahun anggaran tampil", action: assert_visible, selector: "#mySelect" }
+      - { name: "Pastikan tabel pengadaan #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_tu_uppbj_pengadaan_list
+    name: "Workflow Role (Ka. TU UPPBJ Balaikota): Daftar paket /uppbj/pengadaan/tu"
+    module: workflow
+    type: ui
+    tags: [workflow, role-handoff, uat, readonly]
+    auth_profile: katuuppbj
+    expected_result: "Ka. TU UPPBJ dapat membuka /uppbj/pengadaan/tu dan melihat #mySelect serta #tablez tanpa error."
+    steps:
+      - { name: "Buka /uppbj/pengadaan/tu sebagai Ka. TU UPPBJ", action: goto, url: "/uppbj/pengadaan/tu" }
+      - { name: "Pastikan tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+      - { name: "Pastikan pemilih tahun anggaran tampil", action: assert_visible, selector: "#mySelect" }
+      - { name: "Pastikan tabel pengadaan #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_pokja_pengadaan_list
+    name: "Workflow Role (Anggota Pokja BK 1): Daftar paket /pokja/pengadaan"
+    module: workflow
+    type: ui
+    tags: [workflow, role-handoff, uat, readonly]
+    auth_profile: pokja
+    expected_result: "Halaman /pokja/pengadaan memuat #mySelect dan #tablez tanpa error."
+    steps:
+      - { name: "Buka /pokja/pengadaan", action: goto, url: "/pokja/pengadaan" }
+      - { name: "Pastikan tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+      - { name: "Pastikan pemilih tahun anggaran tampil", action: assert_visible, selector: "#mySelect" }
+      - { name: "Pastikan tabel pengadaan #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_pokja_tes_pengadaan_list
+    name: "Workflow Role (Anggota Pokja Tes 2026): Daftar paket /pokja/pengadaan"
+    module: workflow
+    type: ui
+    tags: [workflow, role-handoff, scope, uat, readonly]
+    auth_profile: pokja_tes
+    expected_result: "Anggota Pokja 200010 dapat membuka /pokja/pengadaan untuk grup Pokja-nya tanpa error."
+    steps:
+      - { name: "Buka /pokja/pengadaan sebagai Pokja 200010", action: goto, url: "/pokja/pengadaan" }
+      - { name: "Pastikan tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+      - { name: "Pastikan pemilih tahun anggaran tampil", action: assert_visible, selector: "#mySelect" }
+      - { name: "Pastikan tabel pengadaan #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_pp_pengadaan_list
+    name: "Workflow Role (Pejabat Pengadaan): Daftar paket Non-Tender /pp/pengadaan_nontender"
+    module: workflow
+    type: ui
+    tags: [workflow, role-handoff, uat, readonly]
+    auth_profile: pp_balaikota
+    expected_result: "Halaman /pp/pengadaan_nontender memuat #mySelect dan #tablez tanpa error."
+    steps:
+      - { name: "Buka /pp/pengadaan_nontender", action: goto, url: "/pp/pengadaan_nontender" }
+      - { name: "Pastikan tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+      - { name: "Pastikan pemilih tahun anggaran tampil", action: assert_visible, selector: "#mySelect" }
+      - { name: "Pastikan tabel Non-Tender #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_auditor_pengadaan_list
+    name: "Workflow Role (Auditor): Daftar paket baca-saja /auditor/pengadaan"
+    module: workflow
+    type: ui
+    tags: [workflow, role-handoff, uat, readonly]
+    auth_profile: auditor
+    expected_result: "Halaman /auditor/pengadaan (dengan akses Audit SK/token aktif) memuat #searchForm dan #resultsTable tanpa error."
+    steps:
+      - { name: "Buka /auditor/pengadaan", action: goto, url: "/auditor/pengadaan" }
+      - { name: "Pastikan tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+      - { name: "Pastikan form filter tampil", action: assert_visible, selector: "#searchForm" }
+      - { name: "Pastikan tabel hasil tampil", action: assert_visible, selector: "#resultsTable" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_tim_monev_pengadaan_list
+    name: "Workflow Role (Tim Monev): Laporan Monev Tender /timmonev/dasbor/monev"
+    module: workflow
+    type: ui
+    tags: [workflow, role-handoff, uat, readonly]
+    auth_profile: tim_monev
+    expected_result: "Halaman /timmonev/dasbor/monev memuat pemilih tahun #inputtahun dan tabel #tablez tanpa error."
+    steps:
+      - { name: "Buka /timmonev/dasbor/monev", action: goto, url: "/timmonev/dasbor/monev" }
+      - { name: "Pastikan tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+      - { name: "Pastikan pemilih tahun #inputtahun tampil", action: assert_visible, selector: "#inputtahun" }
+      - { name: "Pastikan tabel hasil #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_monev_uppbj_pengadaan_list
+    name: "Workflow Role (Monev Ka. UPPBJ): Daftar paket /uppbj/pengadaan"
+    module: workflow
+    type: ui
+    tags: [workflow, role-handoff, scope, uat, readonly]
+    auth_profile: monev_uppbj
+    expected_result: "Monev Ka. UPPBJ dapat membuka /uppbj/pengadaan sesuai wilayahnya tanpa error."
+    steps:
+      - { name: "Buka /uppbj/pengadaan sebagai Monev Ka. UPPBJ", action: goto, url: "/uppbj/pengadaan" }
+      - { name: "Pastikan tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+      - { name: "Pastikan pemilih tahun anggaran tampil", action: assert_visible, selector: "#mySelect" }
+      - { name: "Pastikan tabel pengadaan #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }

@@ -1,0 +1,32 @@
+cases:
+  - id: elang_legacy_tender_multi_role
+    name: "Alur Legacy Tender: Estafet Reviu & Surat Lintas Grup Pokja (TAHAP10 -> TAHAP11 -> TAHAP13.2)"
+    module: alur_legacy
+    type: ui
+    tags: [tender, legacy, multi-role, uat, readonly]
+    auth_profile: pokja_tes
+    expected_result: "Pokja Tes 2026 (200010) dan POKJA 2026 (200000) dapat membuka layar detail paket Tender legacy masing-masing tanpa error."
+    steps:
+      - { name: "Pokja 200010 membuka reviu TAHAP10 (AY4HRWRCPZAZUN9EP6SMPVGDKZL6TJ8I)", action: goto, url: "/pokja/pengadaan/reviu/${ELANG_TENDER_T10:-AY4HRWRCPZAZUN9EP6SMPVGDKZL6TJ8I}" }
+      - { name: "Pastikan kartu REVIU PENGADAAN tampil", action: assert_text, selector: "body", contains: "REVIU PENGADAAN" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+      - { name: "Ganti sesi ke Pokja 200000 (POKJA 2026)", action: switch_auth, profile: pokja }
+      - { name: "Pokja 200000 membuka reviu TAHAP11 (NZ1ALVDWENPWG820V82O6DB82XCADDRO)", action: goto, url: "/pokja/pengadaan/reviu/${ELANG_TENDER_T11:-NZ1ALVDWENPWG820V82O6DB82XCADDRO}" }
+      - { name: "Pastikan kartu REVIU PENGADAAN tampil", action: assert_text, selector: "body", contains: "REVIU PENGADAAN" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+      - { name: "Pokja 200000 membuka surat TAHAP13.2 (LYZNPVKJ6IU6RKVE1LL7FKDZ6J1BPXOE)", action: goto, url: "/pokja/pengadaan/surat/${ELANG_TENDER_T132:-LYZNPVKJ6IU6RKVE1LL7FKDZ6J1BPXOE}" }
+      - { name: "Pastikan Surat Permohonan Pengadaan Barang/Jasa tampil", action: assert_text, selector: "body", contains: "Surat Permohonan Pengadaan Barang/Jasa" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_legacy_nontender_pp
+    name: "Alur Legacy Non-Tender: Pejabat Pengadaan membuka Reviu Paket TAHAP10.3"
+    module: alur_legacy
+    type: ui
+    tags: [nontender, legacy, uat, readonly]
+    auth_profile: pp_balaikota
+    expected_result: "Pejabat Pengadaan Balaikota dapat membuka halaman reviu paket Non-Tender legacy tanpa alert DataTables atau error JS."
+    steps:
+      - { name: "Pejabat Pengadaan membuka reviu Non-Tender (D6BTXZ80QXPH9OYVYUXXA2K7NNSHWLRL)", action: goto, url: "/pp/pengadaan_nontender/reviu/${ELANG_NT_T103:-D6BTXZ80QXPH9OYVYUXXA2K7NNSHWLRL}" }
+      - { name: "Pastikan kartu DATA RUP & RIWAYAT REVIU PENGADAAN tampil", action: assert_text, selector: "body", contains: "RIWAYAT REVIU PENGADAAN" }
+      - { name: "Pastikan tabel riwayat reviu tampil", action: assert_visible, selector: "table.tabelku" }
+      - { name: "Pastikan bebas error DOM/DataTables", action: assert_no_dom_errors }

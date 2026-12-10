@@ -1,0 +1,276 @@
+name: elang
+base_url: http://localhost:8082
+
+# Safety Guardrail:
+# Pastikan target selalu menunjuk ke host sandbox lokal (db elang_dev lokal).
+# DILARANG keras mengarahkan test ke dev online (10.15.36.191) atau produksi (10.15.38.24).
+safety:
+  allowed_hosts: ["localhost", "127.0.0.1"]
+  deny_hosts:
+    - "10.15.36.191"
+    - "10.15.38.24"
+    - "10.15.34.217"
+    - "10.15.34.189"
+    - "10.15.34.159"
+    - "elang-bppbj.jakarta.go.id"
+    - "bppbj-dev5.jakarta.go.id"
+
+browser:
+  executable_path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  channel: "chrome"
+  headless: true
+  slow_mo_ms: 0
+  timeout_ms: 15000
+  viewport: { width: 1440, height: 900 }
+  loading_selectors:
+    - ".dataTables_processing"
+    - ".loading-overlay"
+    - ".spinner-border"
+    - "#dsbStatus .fa-spin"
+    - "#overlay"
+  video: "off"
+  trace: "off"
+
+guards:
+  fail_on_dialog: true
+  fail_on_console_error: true
+  fail_on_page_error: true
+  fail_on_http_error: true
+  http_error_min_status: 400
+  ignore_url_patterns:
+    - "favicon.ico"
+    - "assets/upload/"
+    - "debugbar_time="
+    - "challenges.cloudflare.com"
+    - "fonts.googleapis.com"
+    - "fonts.gstatic.com"
+    - "cdnjs.cloudflare.com"
+    - "www.gstatic.com"
+    - "firebase"
+    - "google-analytics.com"
+    - "googletagmanager.com"
+    - "cdn.jsdelivr.net"
+    - "cdn.ampproject.org"
+    - "code.jquery.com"
+    - "cdn.datatables.net"
+  ignore_console_patterns:
+    - "assets/upload/"
+  dom_error_patterns:
+    - "Whoops!"
+    - "Fatal error"
+    - "Undefined index"
+    - "Undefined array key"
+    - "SQLSTATE"
+    - "ErrorException"
+    - "Call to undefined"
+    - "500 Internal Server Error"
+    - "404 Page Not Found"
+  fail_on_blank_page: true
+
+# Cek delta log harian CodeIgniter 4 E-Lang setelah eksekusi test
+log_check:
+  enabled: true
+  path_template: "/Volumes/Backup/php/elangnew/writable/logs/log-{{date:2006-01-02}}.log"
+  fail_patterns: ["CRITICAL", "ERROR"]
+
+# Profil autentikasi reusable per role E-Lang (sumber akun: docs-pribadi/qa/akun-uat-lokal.md & public.pengguna)
+auth_profiles:
+  super_admin:
+    storage_state: ".auth/super_admin.json"
+    check_url: "/dasbor"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Super Admin", action: fill, selector: "input[name='username']", value: "${ELANG_ADMIN_USER:-200090}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  admin:
+    storage_state: ".auth/admin.json"
+    check_url: "/dasbor"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Admin", action: fill, selector: "input[name='username']", value: "${ELANG_ADMIN2_USER:-admin_raja}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  kabppbj:
+    storage_state: ".auth/kabppbj.json"
+    check_url: "/bppbj/pengadaan"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Ka. BPPBJ", action: fill, selector: "input[name='username']", value: "${ELANG_KABPPBJ_USER:-kabppbj}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  tim_monev:
+    storage_state: ".auth/tim_monev.json"
+    check_url: "/dasbor"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Tim Monev", action: fill, selector: "input[name='username']", value: "${ELANG_TIMMONEV_USER:-timmonev}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  ppk_satker:
+    storage_state: ".auth/ppk_satker.json"
+    check_url: "/ppk/sirup_penyedia_baru"
+    check_selector: "a[href*='ppk/dasbor/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username PPK", action: fill, selector: "input[name='username']", value: "${ELANG_PPK_USER:-120079}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Pastikan masuk halaman pilihan satker PPK", action: assert_url, contains: "/ppk/dasbor" }
+      - { name: "Pastikan tabel satker tampil", action: assert_visible, selector: "table.tabelku" }
+      - { name: "Isi token satker 6 karakter", action: fill, selector: "form:has(input[name='kd_satker'][value='${ELANG_PPK_SATKER:-1.04.0.00.0.00.01.0000}']) input[name='token_satker']", value: "${ELANG_PPK_TOKEN:-BQ7JWM}" }
+      - { name: "Submit login satker", action: click, selector: "form:has(input[name='kd_satker'][value='${ELANG_PPK_SATKER:-1.04.0.00.0.00.01.0000}']) button[type='submit']" }
+      - { name: "Verifikasi akses satker terbuka", action: assert_text, selector: "table.tabelku", contains: "Akses sudah dibuka" }
+
+  kamanev:
+    storage_state: ".auth/kamanev.json"
+    check_url: "/evaluasi/pengadaan"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Ka. Subbid M&E", action: fill, selector: "input[name='username']", value: "${ELANG_KAMANEV_USER:-kamanev}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  kauppbj:
+    storage_state: ".auth/kauppbj.json"
+    check_url: "/uppbj/pengadaan"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Ka. UPPBJ Balaikota", action: fill, selector: "input[name='username']", value: "${ELANG_KAUPPBJ_USER:-kauppbj}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  kauppbj_jaksel:
+    storage_state: ".auth/kauppbj_jaksel.json"
+    check_url: "/uppbj/pengadaan"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Ka. UPPBJ Jaksel", action: fill, selector: "input[name='username']", value: "${ELANG_KAUPPBJ_JS_USER:-kauppbjjs}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  katuuppbj:
+    storage_state: ".auth/katuuppbj.json"
+    check_url: "/uppbj/pengadaan/tu"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Ka. TU UPPBJ Balaikota", action: fill, selector: "input[name='username']", value: "${ELANG_KATUUPPBJ_USER:-katuuppbj}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  katuuppbj_jaksel:
+    storage_state: ".auth/katuuppbj_jaksel.json"
+    check_url: "/uppbj/pengadaan/tu"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Ka. TU UPPBJ Jaksel", action: fill, selector: "input[name='username']", value: "${ELANG_KATUUPPBJ_JS_USER:-katuuppbjjs}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  pokja:
+    storage_state: ".auth/pokja.json"
+    check_url: "/pokja/pengadaan"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Anggota Pokja BK 1", action: fill, selector: "input[name='username']", value: "${ELANG_POKJA_USER:-200000}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  pokja_tes:
+    storage_state: ".auth/pokja_tes.json"
+    check_url: "/pokja/pengadaan"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Anggota Pokja Tes 2026", action: fill, selector: "input[name='username']", value: "${ELANG_POKJA_TES_USER:-200010}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  support:
+    storage_state: ".auth/support.json"
+    check_url: "/dasbor"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Support", action: fill, selector: "input[name='username']", value: "${ELANG_SUPPORT_USER:-188233}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  monev_uppbj:
+    storage_state: ".auth/monev_uppbj.json"
+    check_url: "/dasbor"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Monev Ka. UPPBJ", action: fill, selector: "input[name='username']", value: "${ELANG_MONEV_UPPBJ_USER:-kappbj}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  pp_balaikota:
+    storage_state: ".auth/pp_balaikota.json"
+    check_url: "/pp/pengadaan_nontender"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Pejabat Pengadaan", action: fill, selector: "input[name='username']", value: "${ELANG_PP_USER:-pp_balaikota}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Verifikasi tombol logout tampil", action: assert_visible, selector: "a[href*='login/logout']" }
+
+  auditor:
+    storage_state: ".auth/auditor.json"
+    check_url: "/auditor/pengadaan"
+    check_selector: "a[href*='login/logout']"
+    steps:
+      - { name: "Buka halaman login", action: goto, url: "/login" }
+      - { name: "Tutup popup galeri jika muncul", action: click_if_visible, selector: "#PopupModal .close", timeout_ms: 1200 }
+      - { name: "Isi username Auditor", action: fill, selector: "input[name='username']", value: "${ELANG_AUDITOR_USER:-121212}" }
+      - { name: "Isi password", action: fill, selector: "input[name='password']", value: "${ELANG_PASS:-password}" }
+      - { name: "Submit login", action: click, selector: "button[type='submit']" }
+      - { name: "Pastikan masuk halaman manajemen akses Auditor", action: assert_url, contains: "/auditor/dasbor" }
+      - { name: "Pastikan tabel surat tugas Audit tampil", action: assert_visible, selector: "table.tabelku" }
+      - { name: "Isi token audit 6 karakter", action: fill, selector: "form:has(input[name='id_pengguna_satker'][value='${ELANG_AUDITOR_SATKER_ID:-183}']) input[name='token_satker']", value: "${ELANG_AUDITOR_TOKEN:-ZHLFJW}" }
+      - { name: "Submit Login Audit", action: click, selector: "form:has(input[name='id_pengguna_satker'][value='${ELANG_AUDITOR_SATKER_ID:-183}']) button[type='submit']" }
+      - { name: "Verifikasi akses audit terbuka", action: assert_text, selector: "table.tabelku", contains: "Akses sudah dibuka" }

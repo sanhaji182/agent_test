@@ -1,0 +1,26 @@
+cases:
+  - id: elang_ppk_sirup_penyedia_2027
+    name: "PPK SIRUP: Halaman Penyedia Baru TA 2027 tampil dengan sesi satker aktif"
+    module: ppk
+    type: ui
+    tags: [ppk, sirup, uat, readonly]
+    auth_profile: ppk_satker
+    expected_result: "PPK dapat membuka /ppk/sirup_penyedia_baru?tahun_anggaran=2027 dengan panel Informasi PPK dan kolom pencarian RUP tanpa error."
+    steps:
+      - { name: "Buka SIRUP Penyedia TA 2027", action: goto, url: "/ppk/sirup_penyedia_baru?tahun_anggaran=2027" }
+      - { name: "Pastikan tombol Logout Satker tampil", action: assert_visible, selector: "a[href*='ppk/dasbor/logout']" }
+      - { name: "Pastikan info PPK & Tahun Anggaran tampil", action: assert_text, selector: "body", contains: "Informasi PPK dan Tahun Anggaran" }
+      - { name: "Pastikan input pencarian SIRUP tampil", action: assert_visible, selector: "input[name='keywords']" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_ppk_daftar_pengadaan
+    name: "PPK Pengadaan: Daftar paket pengadaan PPK (/ppk/pengadaan)"
+    module: ppk
+    type: ui
+    tags: [ppk, uat, readonly]
+    auth_profile: ppk_satker
+    expected_result: "Halaman daftar pengadaan PPK merender tabel #tablez dan wrapper AdminLTE tanpa alert DataTables/console error."
+    steps:
+      - { name: "Buka /ppk/pengadaan", action: goto, url: "/ppk/pengadaan" }
+      - { name: "Pastikan tabel pengadaan #tablez tampil", action: assert_visible, selector: "#tablez" }
+      - { name: "Pastikan bebas error DOM/DataTables", action: assert_no_dom_errors }

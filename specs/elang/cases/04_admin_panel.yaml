@@ -1,0 +1,33 @@
+cases:
+  - id: elang_admin_dasbor_widget
+    name: "Admin Panel: Matriks & Pratinjau Widget Dasbor (/admin/dasbor_widget)"
+    module: admin
+    type: ui
+    tags: [admin, uat, anti-regresi, readonly]
+    auth_profile: super_admin
+    expected_result: "Halaman konfigurasi matriks widget merender daftar role, editor sakelar, pratinjau, dan tab matriks tanpa alert DataTables, console error, atau double-card AdminLTE."
+    steps:
+      - { name: "Buka /admin/dasbor_widget", action: goto, url: "/admin/dasbor_widget" }
+      - { name: "Pastikan tidak ada double-card AdminLTE membungkus .dsw", action: assert_count, selector: ".card-body .dsw", count: 0 }
+      - { name: "Pastikan tab mode tampil", action: assert_visible, selector: "#dswModeTab" }
+      - { name: "Pastikan daftar role tampil", action: assert_visible, selector: "#dswRoleList" }
+      - { name: "Minimal 1 kartu role ter-render", action: assert_count, selector: ".dsw-role-card", min_count: 1 }
+      - { name: "Pastikan panel editor sakelar tampil", action: assert_visible, selector: "#dswEditorBody" }
+      - { name: "Pastikan panel pratinjau dasbor tampil", action: assert_visible, selector: "#dswPreviewBody" }
+      - { name: "Beralih ke tab Matriks Lengkap", action: click, selector: "#dswModeTab button[data-mode='matriks']" }
+      - { name: "Pastikan tabel matriks tampil", action: assert_visible, selector: "#dswTabel" }
+      - { name: "Uji input pencarian matriks (tanpa Simpan)", action: fill, selector: "#dswCariMatriks", value: "kpi" }
+      - { name: "Pastikan bebas error DOM", action: assert_no_dom_errors }
+
+  - id: elang_admin_alur_pengadaan
+    name: "Admin Panel: Manajemen Alur Pengadaan (/admin/alur_pengadaan)"
+    module: admin
+    type: ui
+    tags: [admin, uat, anti-regresi, readonly]
+    auth_profile: super_admin
+    expected_result: "Halaman konfigurasi alur pengadaan ter-render dalam wrapper AdminLTE penuh dengan #table-alur tanpa error."
+    steps:
+      - { name: "Buka /admin/alur_pengadaan", action: goto, url: "/admin/alur_pengadaan" }
+      - { name: "Pastikan header layout admin tampil", action: assert_visible, selector: "nav.main-header" }
+      - { name: "Pastikan tabel alur tampil", action: assert_visible, selector: "#table-alur" }
+      - { name: "Pastikan bebas error DOM/DataTables", action: assert_no_dom_errors }

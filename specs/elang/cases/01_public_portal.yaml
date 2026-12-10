@@ -1,0 +1,25 @@
+id: elang_public_home_pages
+name: "Public: Beranda, Profil, Berita, Pusat Unduhan, FAQ & Kontak bebas JS/DOM error"
+module: public
+type: ui
+tags: [smoke, public, readonly]
+expected_result: "Semua halaman publik aktif pada navbar E-Lang render sempurna tanpa HTTP >= 400, console.error, atau error PHP/SQL di DOM."
+steps:
+  - { name: "Buka halaman utama /", action: goto, url: "/" }
+  - { name: "Pastikan body tampil", action: assert_visible, selector: "body" }
+  - { name: "Pastikan bebas pola error server", action: assert_no_dom_errors }
+  - { name: "Buka halaman /profil", action: goto, url: "/profil" }
+  - { name: "Pastikan body /profil tampil", action: assert_visible, selector: "body" }
+  - { name: "Pastikan /profil bebas error", action: assert_no_dom_errors }
+  - { name: "Buka halaman /home/berita", action: goto, url: "/home/berita" }
+  - { name: "Pastikan body /home/berita tampil", action: assert_visible, selector: "body" }
+  - { name: "Pastikan /home/berita bebas error", action: assert_no_dom_errors }
+  - { name: "Buka halaman /home/pusat_unduhan", action: goto, url: "/home/pusat_unduhan" }
+  - { name: "Pastikan tabel dokumen pusat unduhan tampil", action: assert_visible, selector: "#tablez" }
+  - { name: "Pastikan /home/pusat_unduhan bebas error", action: assert_no_dom_errors }
+  - { name: "Buka halaman /faq", action: goto, url: "/faq" }
+  - { name: "Pastikan akordeon FAQ tampil", action: assert_visible, selector: "#faqAccordion" }
+  - { name: "Pastikan /faq bebas error", action: assert_no_dom_errors }
+  - { name: "Buka halaman /kontak", action: goto, url: "/kontak" }
+  - { name: "Pastikan body /kontak tampil", action: assert_visible, selector: "body" }
+  - { name: "Pastikan /kontak bebas error", action: assert_no_dom_errors }
