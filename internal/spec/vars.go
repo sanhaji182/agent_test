@@ -13,6 +13,30 @@ var (
 	tplVarPattern  = regexp.MustCompile(`\{\{([A-Za-z0-9_.:-]+)\}\}`)
 )
 
+// IsReservedServerEnv returns true for host control-plane secrets that specs must never read via os.LookupEnv.
+func IsReservedServerEnv(key string) bool {
+	switch strings.ToUpper(strings.TrimSpace(key)) {
+	case "API_KEY",
+		"JWT_SECRET",
+		"GITHUB_WEBHOOK_SECRET",
+		"DATABASE_URL",
+		"REDIS_URL",
+		"ANTHROPIC_API_KEY",
+		"OPENAI_API_KEY",
+		"LLM_API_KEY",
+		"LLM_FALLBACK_API_KEY",
+		"STEEL_API_KEY",
+		"GOTEST_ADMIN_EMAIL",
+		"GOTEST_ADMIN_PASSWORD",
+		"GOTEST_ADMIN_PASSWORD_HASH",
+		"AWS_SECRET_ACCESS_KEY",
+		"AWS_SESSION_TOKEN":
+		return true
+	default:
+		return false
+	}
+}
+
 // Interpolate expands ${ENV_VAR}, ${ENV_VAR:-default}, {{timestamp}}, {{date:FORMAT}}, and {{var}} placeholders.
 func Interpolate(input string, vars map[string]string) string {
 	if input == "" {
@@ -28,8 +52,10 @@ func Interpolate(input string, vars map[string]string) string {
 		if len(sub) >= 3 {
 			defVal = sub[2]
 		}
-		if val, ok := os.LookupEnv(key); ok {
-			return val
+		if !IsReservedServerEnv(key) {
+			if val, ok := os.LookupEnv(key); ok {
+				return val
+			}
 		}
 		if vars != nil {
 			if val, ok := vars[key]; ok {

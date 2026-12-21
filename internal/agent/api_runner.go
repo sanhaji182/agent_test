@@ -23,10 +23,19 @@ import (
 
 // APIOptions configures real HTTP/API test execution.
 type APIOptions struct {
-	BaseURLOverride string
-	DisableLogCheck bool
-	FailFast        bool
-	OnStepEvent     func(evt StepEvent)
+	BaseURLOverride         string
+	ChromePath              string
+	IgnoreProjectChromePath bool
+	SandboxFiles            bool
+	IsolatedEnv             bool
+	GlobalDenyHosts         []string
+	GlobalAllowedHosts      []string
+	RequireAllowedHosts     bool
+	LogCheckAllowedDirs     []string
+	DisableLogCheck         bool
+	FailFast                bool
+	InitialVars             map[string]string
+	OnStepEvent             func(evt StepEvent)
 }
 
 // APIRunner executes real HTTP/API test specifications using net/http and gjson.
@@ -144,14 +153,30 @@ func (r *APIRunner) RunSpecSuite(ctx context.Context, project *spec.ProjectConfi
 	if r.opts.BaseURLOverride != "" {
 		effProj.BaseURL = r.opts.BaseURLOverride
 	}
+	effProj.Safety = spec.ApplyGlobalSafety(effProj.Safety, r.opts.GlobalDenyHosts, r.opts.GlobalAllowedHosts)
+	if r.opts.RequireAllowedHosts && len(effProj.Safety.AllowedHosts) == 0 && len(effProj.Safety.EnforcedAllowedHosts) == 0 {
+		return nil, fmt.Errorf("safety block: allowed_hosts is required in server mode")
+	}
 
 	startAll := time.Now()
+	sharedVars := make(map[string]string, len(r.opts.InitialVars))
+	for k, v := range r.opts.InitialVars {
+		sharedVars[k] = v
+	}
+	var projEnv map[string]string
+	if r.opts.IsolatedEnv {
+		projEnv = spec.LoadProjectEnvOnly(effProj.Dir)
+	} else {
+		projEnv = spec.LoadProjectEnv(effProj.Dir)
+	}
+
 	out := &RunResult{
 		Failures: []Failure{},
 	}
 
 	for _, tc := range cases {
-		cr := r.runCase(ctx, &effProj, tc)
+		cr, caseVars := r.runCaseWithVars(ctx, &effProj, tc, projEnv, sharedVars)
+		mergeExtractedVars(sharedVars, tc.ExportVars, caseVars)
 		out.Total++
 		out.Cases = append(out.Cases, cr)
 		out.APILogs = append(out.APILogs, cr.APILogs...)
@@ -172,32 +197,80 @@ func (r *APIRunner) RunSpecSuite(ctx context.Context, project *spec.ProjectConfi
 		}
 	}
 
+	out.ExportedVars = sharedVars
 	out.DurationMs = time.Since(startAll).Milliseconds()
 	return out, nil
 }
 
-func (r *APIRunner) runCase(ctx context.Context, proj *spec.ProjectConfig, tc *spec.TestCaseSpec) CaseResult {
+func mergeExtractedVars(dst map[string]string, allow []string, src map[string]string) {
+	if len(src) == 0 {
+		return
+	}
+	if len(allow) == 0 {
+		for k, v := range src {
+			dst[k] = v
+		}
+		return
+	}
+	allowed := make(map[string]bool, len(allow))
+	for _, k := range allow {
+		allowed[k] = true
+	}
+	for k, v := range src {
+		if allowed[k] {
+			dst[k] = v
+		}
+	}
+}
+
+func (r *APIRunner) runCaseWithVars(ctx context.Context, proj *spec.ProjectConfig, tc *spec.TestCaseSpec, projEnv, sharedVars map[string]string) (CaseResult, map[string]string) {
 	startCase := time.Now()
 	cr := CaseResult{
-		ID:             tc.ID,
-		Name:           tc.Name,
-		Module:         tc.Module,
-		Type:           "api",
-		ExpectedResult: tc.ExpectedResult,
-		Status:         "failed",
+		ID:                 tc.ID,
+		Name:               tc.Name,
+		Module:             tc.Module,
+		RequirementID:      tc.RequirementID,
+		AcceptanceCriteria: tc.AcceptanceCriteria,
+		AuthProfile:        tc.AuthProfile,
+		AssertionCount:     spec.CountCaseAssertions(tc),
+		DatasetRow:         tc.DatasetVars,
+		Type:               "api",
+		ExpectedResult:     tc.ExpectedResult,
+		Status:             "failed",
 	}
 
 	if len(tc.Requests) == 0 {
 		cr.Error = "API test case has 0 requests (strict anti-false-green rejection)"
 		cr.DurationMs = time.Since(startCase).Milliseconds()
-		return cr
+		return cr, nil
 	}
 
 	jar, _ := cookiejar.New(nil)
-	vars := make(map[string]string)
+	vars := make(map[string]string, len(projEnv)+len(sharedVars)+len(tc.DatasetVars))
+	for k, v := range projEnv {
+		vars[k] = v
+	}
+	for k, v := range sharedVars {
+		vars[k] = v
+	}
+	for k, v := range tc.DatasetVars {
+		vars[k] = v
+	}
+	extracted := make(map[string]string)
 
 	disableLog := r.opts.DisableLogCheck || (tc.Guards != nil && tc.Guards.DisableLogCheck)
-	logWatcher := NewLogWatcher(proj.LogCheck, disableLog)
+	effectiveLogCfg := proj.LogCheck
+	if !disableLog && effectiveLogCfg.Enabled && r.opts.SandboxFiles {
+		resolvedLogPath := spec.Interpolate(effectiveLogCfg.PathTemplate, nil)
+		safeLogPath, logErr := validateLogCheckPath(resolvedLogPath, proj.Dir, r.opts.LogCheckAllowedDirs)
+		if logErr != nil {
+			cr.Error = logErr.Error()
+			cr.DurationMs = time.Since(startCase).Milliseconds()
+			return cr, nil
+		}
+		effectiveLogCfg.PathTemplate = safeLogPath
+	}
+	logWatcher := NewLogWatcher(effectiveLogCfg, disableLog)
 
 	for idx, reqSpec := range tc.Requests {
 		stepIdx := idx + 1
@@ -218,7 +291,7 @@ func (r *APIRunner) runCase(ctx context.Context, proj *spec.ProjectConfig, tc *s
 			})
 		}
 
-		entry, sr, err := r.executeRequest(ctx, proj, tc, &reqSpec, stepIdx, jar, vars)
+		entry, sr, err := r.executeRequest(ctx, proj, tc, &reqSpec, stepIdx, jar, vars, extracted)
 		cr.APILogs = append(cr.APILogs, entry)
 		cr.Steps = append(cr.Steps, sr)
 
@@ -259,7 +332,7 @@ func (r *APIRunner) runCase(ctx context.Context, proj *spec.ProjectConfig, tc *s
 		cr.Status = "passed"
 	}
 	cr.DurationMs = time.Since(startCase).Milliseconds()
-	return cr
+	return cr, extracted
 }
 
 func (r *APIRunner) executeRequest(
@@ -270,6 +343,7 @@ func (r *APIRunner) executeRequest(
 	stepIdx int,
 	jar *cookiejar.Jar,
 	vars map[string]string,
+	extracted map[string]string,
 ) (APILogEntry, StepResult, error) {
 	start := time.Now()
 	method := strings.ToUpper(strings.TrimSpace(reqSpec.Method))
@@ -333,9 +407,30 @@ func (r *APIRunner) executeRequest(
 			statePath = filepath.Join(proj.Dir, statePath)
 		}
 		if statePath != "" {
+			if r.opts.SandboxFiles {
+				safeStatePath, sErr := validateAuthStatePath(statePath, proj.Dir)
+				if sErr != nil {
+					entry.Error = sErr.Error()
+					sr.Error = sErr.Error()
+					sr.DurationMs = time.Since(start).Milliseconds()
+					return entry, sr, sErr
+				}
+				statePath = safeStatePath
+			}
 			if _, statErr := os.Stat(statePath); os.IsNotExist(statErr) && proj != nil && len(proj.AuthProfiles) > 0 {
 				if matchedProfile := findMatchingAuthProfile(proj, statePath); matchedProfile != "" {
-					pw := NewNativePlaywrightRunner(PlaywrightOptions{Headless: true, StrictMode: true})
+					pw := NewNativePlaywrightRunner(PlaywrightOptions{
+						Headless:                true,
+						StrictMode:              true,
+						ChromePath:              r.opts.ChromePath,
+						IgnoreProjectChromePath: r.opts.IgnoreProjectChromePath,
+						SandboxFiles:            r.opts.SandboxFiles,
+						GlobalDenyHosts:         r.opts.GlobalDenyHosts,
+						GlobalAllowedHosts:      r.opts.GlobalAllowedHosts,
+						RequireAllowedHosts:     r.opts.RequireAllowedHosts,
+						DisableLogCheck:         r.opts.DisableLogCheck,
+						LogCheckAllowedDirs:     r.opts.LogCheckAllowedDirs,
+					})
 					if loginErr := pw.RunAuthProfile(ctx, proj, matchedProfile); loginErr != nil {
 						err := fmt.Errorf("auto-login for cookie_file profile %q failed: %w", matchedProfile, loginErr)
 						entry.Error = err.Error()
@@ -422,14 +517,19 @@ func (r *APIRunner) executeRequest(
 	if reqSpec.TimeoutMs > 0 {
 		timeout = time.Duration(reqSpec.TimeoutMs) * time.Millisecond
 	}
+	transport := &http.Transport{
+		DialContext: spec.NewSafeDialContext(proj.Safety),
+	}
+	defer transport.CloseIdleConnections()
 	client := &http.Client{
-		Jar:     jar,
-		Timeout: timeout,
+		Jar:       jar,
+		Timeout:   timeout,
+		Transport: transport,
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return fmt.Errorf("stopped after 10 redirects")
 			}
-			return spec.ValidateTargetURL(r.URL.String(), proj.Safety)
+			return spec.ValidateTargetURLWithDNS(r.Context(), r.URL.String(), proj.Safety)
 		},
 	}
 
@@ -459,15 +559,15 @@ func (r *APIRunner) executeRequest(
 		entry.ResponseBody = entry.ResponseBody[:8192] + "...(truncated)"
 	}
 
-	// Extract variables for downstream requests
-	if err := extractVars(reqSpec.Extract, resp, respBytes, vars); err != nil {
+	// Extract variables for downstream requests & suite handoff
+	if err := extractVars(reqSpec.Extract, resp, respBytes, vars, extracted); err != nil {
 		entry.Error = err.Error()
 		sr.Error = err.Error()
 		return entry, sr, err
 	}
 
 	// Run assertions
-	passedList, assertErr := assertAPIResponse(proj, tc, reqSpec, resp, respBytes, latencyMs)
+	passedList, assertErr := assertAPIResponse(proj, tc, reqSpec, resp, respBytes, latencyMs, vars)
 	entry.Assertions = passedList
 	if assertErr != nil {
 		entry.Passed = false
@@ -489,6 +589,7 @@ func assertAPIResponse(
 	resp *http.Response,
 	body []byte,
 	latencyMs int64,
+	vars map[string]string,
 ) ([]string, error) {
 	var passed []string
 	a := reqSpec.Assert
@@ -528,18 +629,20 @@ func assertAPIResponse(
 
 	// 3. Headers exact / contains
 	for k, expected := range a.Headers {
+		expVal := spec.Interpolate(expected, vars)
 		actual := resp.Header.Get(k)
-		if actual != expected {
-			return passed, fmt.Errorf("header %q expected %q, got %q", k, expected, actual)
+		if actual != expVal {
+			return passed, fmt.Errorf("header %q expected %q, got %q", k, expVal, actual)
 		}
-		passed = append(passed, fmt.Sprintf("header %s == %s", k, expected))
+		passed = append(passed, fmt.Sprintf("header %s == %s", k, expVal))
 	}
 	for k, substr := range a.HeadersContain {
+		expSub := spec.Interpolate(substr, vars)
 		actual := resp.Header.Get(k)
-		if !strings.Contains(strings.ToLower(actual), strings.ToLower(substr)) {
-			return passed, fmt.Errorf("header %q expected to contain %q, got %q", k, substr, actual)
+		if !strings.Contains(strings.ToLower(actual), strings.ToLower(expSub)) {
+			return passed, fmt.Errorf("header %q expected to contain %q, got %q", k, expSub, actual)
 		}
-		passed = append(passed, fmt.Sprintf("header %s contains %s", k, substr))
+		passed = append(passed, fmt.Sprintf("header %s contains %s", k, expSub))
 	}
 
 	// 4. JSON assertions via gjson
@@ -562,17 +665,19 @@ func assertAPIResponse(
 				passed = append(passed, fmt.Sprintf("json %s not_empty", ja.Path))
 			}
 			if ja.Equals != nil {
-				expStr := fmt.Sprintf("%v", ja.Equals)
+				expAny := spec.InterpolateAny(ja.Equals, vars)
+				expStr := fmt.Sprintf("%v", expAny)
 				if res.String() != expStr && res.Raw != expStr {
-					return passed, fmt.Errorf("json path %q expected %v, got %q", ja.Path, ja.Equals, res.String())
+					return passed, fmt.Errorf("json path %q expected %v, got %q", ja.Path, expAny, res.String())
 				}
-				passed = append(passed, fmt.Sprintf("json %s == %v", ja.Path, ja.Equals))
+				passed = append(passed, fmt.Sprintf("json %s == %v", ja.Path, expAny))
 			}
 			if ja.Contains != "" {
-				if !strings.Contains(res.String(), ja.Contains) {
-					return passed, fmt.Errorf("json path %q expected to contain %q, got %q", ja.Path, ja.Contains, res.String())
+				expSub := spec.Interpolate(ja.Contains, vars)
+				if !strings.Contains(res.String(), expSub) {
+					return passed, fmt.Errorf("json path %q expected to contain %q, got %q", ja.Path, expSub, res.String())
 				}
-				passed = append(passed, fmt.Sprintf("json %s contains %q", ja.Path, ja.Contains))
+				passed = append(passed, fmt.Sprintf("json %s contains %q", ja.Path, expSub))
 			}
 			if ja.LenEq != nil {
 				actualLen := gjsonLength(res)
@@ -594,16 +699,18 @@ func assertAPIResponse(
 	// 5. Body contains / not_contains + server error pattern check on expected-success calls
 	bodyStr := string(body)
 	for _, sub := range a.BodyContains {
-		if !strings.Contains(bodyStr, sub) {
-			return passed, fmt.Errorf("response body missing expected text %q", sub)
+		expSub := spec.Interpolate(sub, vars)
+		if !strings.Contains(bodyStr, expSub) {
+			return passed, fmt.Errorf("response body missing expected text %q", expSub)
 		}
-		passed = append(passed, fmt.Sprintf("body contains %q", sub))
+		passed = append(passed, fmt.Sprintf("body contains %q", expSub))
 	}
 	for _, sub := range a.BodyNotContains {
-		if strings.Contains(bodyStr, sub) {
-			return passed, fmt.Errorf("response body contains forbidden text %q", sub)
+		expSub := spec.Interpolate(sub, vars)
+		if strings.Contains(bodyStr, expSub) {
+			return passed, fmt.Errorf("response body contains forbidden text %q", expSub)
 		}
-		passed = append(passed, fmt.Sprintf("body not_contains %q", sub))
+		passed = append(passed, fmt.Sprintf("body not_contains %q", expSub))
 	}
 
 	if resp.StatusCode < 400 && (tc.Guards == nil || !tc.Guards.DisableLogCheck) {
@@ -634,7 +741,13 @@ func gjsonLength(res gjson.Result) int {
 	return 0
 }
 
-func extractVars(rules map[string]spec.ExtractRule, resp *http.Response, body []byte, vars map[string]string) error {
+func extractVars(rules map[string]spec.ExtractRule, resp *http.Response, body []byte, vars map[string]string, extracted map[string]string) error {
+	setVar := func(k, v string) {
+		vars[k] = v
+		if extracted != nil {
+			extracted[k] = v
+		}
+	}
 	for varName, rule := range rules {
 		switch strings.ToLower(rule.From) {
 		case "json", "":
@@ -642,18 +755,18 @@ func extractVars(rules map[string]spec.ExtractRule, resp *http.Response, body []
 			if !res.Exists() {
 				return fmt.Errorf("extract %q: json path %q not found", varName, rule.Path)
 			}
-			vars[varName] = res.String()
+			setVar(varName, res.String())
 		case "header":
 			val := resp.Header.Get(rule.Path)
 			if val == "" {
 				return fmt.Errorf("extract %q: header %q empty", varName, rule.Path)
 			}
-			vars[varName] = val
+			setVar(varName, val)
 		case "cookie":
 			found := false
 			for _, c := range resp.Cookies() {
 				if c.Name == rule.Path {
-					vars[varName] = c.Value
+					setVar(varName, c.Value)
 					found = true
 					break
 				}
@@ -662,7 +775,7 @@ func extractVars(rules map[string]spec.ExtractRule, resp *http.Response, body []
 				return fmt.Errorf("extract %q: cookie %q not found", varName, rule.Path)
 			}
 		case "body":
-			vars[varName] = string(body)
+			setVar(varName, string(body))
 		default:
 			return fmt.Errorf("extract %q: unsupported source %q", varName, rule.From)
 		}

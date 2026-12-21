@@ -1,6 +1,9 @@
 // GoTest Agent Lite - Embedded Playwright Worker (100% deterministic, 0 false-green)
 'use strict';
 
+const dns = require('dns');
+const net = require('net');
+const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -14,6 +17,101 @@ const EVIDENCE_ACTIONS = new Set([
 
 function hashBuffer(buf) {
   return crypto.createHash('md5').update(buf).digest('hex');
+}
+
+function hashText(str) {
+  return crypto.createHash('md5').update(String(str || ''), 'utf8').digest('hex');
+}
+
+const SENSITIVE_KEY_RE = /^(pass|passwd|password|secret|token|csrf|api_key|apikey|authorization|cookie|access_token|refresh_token)$/i;
+function isSensitiveKey(k) {
+  const lk = String(k || '').toLowerCase();
+  if (SENSITIVE_KEY_RE.test(lk)) return true;
+  return lk.includes('password') || lk.includes('passwd') || lk.includes('secret') || lk.includes('token') || lk.includes('csrf') || lk.includes('api_key');
+}
+
+function redactObj(val) {
+  if (Array.isArray(val)) return val.map(redactObj);
+  if (val && typeof val === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = isSensitiveKey(k) ? '[REDACTED]' : redactObj(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+function redactPayload(raw, maxLen = 4096) {
+  if (!raw || typeof raw !== 'string') return '';
+  let text = raw.trim();
+  if (!text) return '';
+  if (text.startsWith('{') || text.startsWith('[')) {
+    try {
+      text = JSON.stringify(redactObj(JSON.parse(text)));
+    } catch (_) {}
+  } else if (text.includes('=') && !text.includes('<')) {
+    text = text.replace(/([A-Za-z0-9_.\-\[\]]+)=([^&\s]*)/g, (m, k, v) => {
+      return isSensitiveKey(k) ? `${k}=[REDACTED]` : m;
+    });
+  }
+  if (text.length > maxLen) {
+    return text.slice(0, maxLen) + '...(truncated)';
+  }
+  return text;
+}
+
+async function getDomSig(page) {
+  if (!page || page.isClosed()) return '';
+  try {
+    const sig = await page.evaluate(() => {
+      const body = document.body;
+      const txt = body ? (body.innerText || '') : '';
+      const inputs = Array.from(document.querySelectorAll('input, textarea, select'))
+        .slice(0, 60)
+        .map((el) => (el.type === 'checkbox' || el.type === 'radio') ? (el.checked ? '1' : '0') : (el.type === 'password' ? String((el.value || '').length) : String(el.value || '').slice(0, 40)))
+        .join('|');
+      return `${document.title || ''}|${txt.length}|${txt.slice(0, 500)}|${txt.slice(-300)}|${inputs}`;
+    });
+    return hashText(sig);
+  } catch (_) {
+    return '';
+  }
+}
+
+async function withTempHighlight(page, loc, isAssert, fn) {
+  let restoreHandle = null;
+  if (page && !page.isClosed() && loc) {
+    try {
+      const target = loc.first();
+      const vis = await target.isVisible().catch(() => false);
+      if (vis) {
+        const color = isAssert ? '#10b981' : '#e11d48';
+        restoreHandle = await target.evaluateHandle((el, c) => {
+          const prevOutline = el.style.outline;
+          const prevOffset = el.style.outlineOffset;
+          el.style.outline = `3px solid ${c}`;
+          el.style.outlineOffset = '2px';
+          return { el, prevOutline, prevOffset };
+        }, color).catch(() => null);
+      }
+    } catch (_) {
+      restoreHandle = null;
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    if (restoreHandle) {
+      await restoreHandle.evaluate((info) => {
+        if (info && info.el) {
+          info.el.style.outline = info.prevOutline || '';
+          info.el.style.outlineOffset = info.prevOffset || '';
+        }
+      }).catch(() => {});
+      await restoreHandle.dispose().catch(() => {});
+    }
+  }
 }
 
 const jobPath = process.argv[2];
@@ -88,47 +186,237 @@ function interpolate(str, vars) {
   return out;
 }
 
+function normalizeHost(raw) {
+  let h = String(raw || '').trim().toLowerCase();
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
+  if (h.endsWith('.')) h = h.slice(0, -1);
+  return h;
+}
+
+function ipv4ToInt(ip) {
+  const parts = String(ip || '').split('.');
+  if (parts.length !== 4) return null;
+  let num = 0;
+  for (const p of parts) {
+    if (!/^\d+$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    num = ((num << 8) >>> 0) + n;
+  }
+  return num >>> 0;
+}
+
+function matchIPv4CIDR(hostIP, cidr) {
+  const idx = cidr.indexOf('/');
+  if (idx === -1) return false;
+  const baseStr = cidr.slice(0, idx);
+  const bits = Number(cidr.slice(idx + 1));
+  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+  const hostNum = ipv4ToInt(hostIP);
+  const baseNum = ipv4ToInt(baseStr);
+  if (hostNum === null || baseNum === null) return false;
+  if (bits === 0) return true;
+  const mask = (0xffffffff << (32 - bits)) >>> 0;
+  return ((hostNum & mask) >>> 0) === ((baseNum & mask) >>> 0);
+}
+
+function isBlockedMetadataOrLinkLocal(host) {
+  const h = normalizeHost(host);
+  if (!h) return false;
+  if (h === 'metadata.google.internal' || h === 'metadata.goog' || h === '169.254.169.254' || h === '169.254.170.2' || h === '100.100.100.200' || h === 'fd00:ec2::254') {
+    return true;
+  }
+  if (h === '0.0.0.0' || h === '::' || h === '0:0:0:0:0:0:0:0') return true;
+  if (h.startsWith('169.254.')) return true;
+  if (h.startsWith('::ffff:')) {
+    const mapped = h.slice(7);
+    if (isBlockedMetadataOrLinkLocal(mapped)) return true;
+  }
+  if (h.startsWith('fe80:') || h.startsWith('fe9') || h.startsWith('fea') || h.startsWith('feb') || h.startsWith('ff02:') || h.startsWith('ff12:')) {
+    return true;
+  }
+  return false;
+}
+
+function isLoopbackIP(ipStr) {
+  const h = normalizeHost(ipStr);
+  if (!h) return false;
+  if (h === '::1' || h === '0:0:0:0:0:0:0:1') return true;
+  if (h.startsWith('::ffff:')) {
+    return isLoopbackIP(h.slice(7));
+  }
+  if (net.isIP(h) === 4) {
+    return h.startsWith('127.');
+  }
+  return false;
+}
+
+const dnsValidationCache = new Map();
+
+function checkResolvedIPAgainstSafety(ipStr, origHost, safety) {
+  let cleanIP = normalizeHost(ipStr);
+  if (cleanIP.startsWith('::ffff:') && net.isIP(cleanIP.slice(7)) === 4) {
+    cleanIP = cleanIP.slice(7);
+  }
+  if (isBlockedMetadataOrLinkLocal(cleanIP)) {
+    throw new Error(`safety block: host "${origHost}" resolved to blocked metadata/link-local IP ${cleanIP}`);
+  }
+  const normOrig = normalizeHost(origHost);
+  if (isLoopbackIP(cleanIP) && net.isIP(normOrig) === 0 && normOrig !== 'localhost') {
+    throw new Error(`safety block: host "${origHost}" resolved to loopback IP ${cleanIP} (DNS rebinding blocked)`);
+  }
+  const sf = safety || {};
+  for (const deny of (sf.deny_hosts || [])) {
+    if (matchHostPattern(cleanIP, deny)) {
+      throw new Error(`safety block: host "${origHost}" resolved to ${cleanIP} in deny_hosts ("${deny}")`);
+    }
+  }
+  for (const deny of (sf.enforced_deny_hosts || [])) {
+    if (matchHostPattern(cleanIP, deny)) {
+      throw new Error(`safety block: host "${origHost}" resolved to ${cleanIP} in GOTEST_DENY_HOSTS ("${deny}")`);
+    }
+  }
+}
+
+async function validateHostDNS(rawURL, safety) {
+  let u;
+  try {
+    u = new URL(String(rawURL || '').trim());
+  } catch (_) {
+    return;
+  }
+  const scheme = String(u.protocol || '').toLowerCase();
+  if (scheme !== 'http:' && scheme !== 'https:') return;
+  const host = normalizeHost(u.hostname);
+  if (!host) return;
+  if (net.isIP(host) !== 0) {
+    checkResolvedIPAgainstSafety(host, host, safety);
+    return;
+  }
+  const now = Date.now();
+  let ips;
+  const cached = dnsValidationCache.get(host);
+  if (cached && cached.exp > now) {
+    ips = cached.ips;
+  } else {
+    let timer;
+    try {
+      const res = await Promise.race([
+        dns.promises.lookup(host, { all: true }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('DNS lookup timeout')), 3000);
+        }),
+      ]);
+      ips = (res || []).map((r) => r && r.address).filter(Boolean);
+    } catch (err) {
+      throw new Error(`safety block: DNS lookup failed for "${host}": ${err && err.message ? err.message : err}`);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!ips || ips.length === 0) {
+      throw new Error(`safety block: host "${host}" resolved to no IP addresses`);
+    }
+    if (dnsValidationCache.size > 512) dnsValidationCache.clear();
+    dnsValidationCache.set(host, { ips, exp: now + 30000 });
+  }
+  for (const ip of ips) {
+    checkResolvedIPAgainstSafety(ip, host, safety);
+  }
+}
+
 function matchHostPattern(host, pattern) {
+  const h = normalizeHost(host);
   let p = String(pattern || '').trim().toLowerCase();
-  if (!p) return false;
-  if (p.includes(':') && !p.startsWith('[')) {
+  if (!p || !h) return false;
+  if (p === '*') return true;
+  if (p.includes('/')) {
+    return matchIPv4CIDR(h, p);
+  }
+  if (p.startsWith('[')) {
+    const end = p.indexOf(']');
+    if (end > 1) p = p.slice(1, end);
+  } else if (net.isIP(p) === 0 && p.includes(':') && p.indexOf(':') === p.lastIndexOf(':')) {
     p = p.split(':')[0];
+  }
+  p = normalizeHost(p);
+  if (net.isIP(p) === 6 && net.isIP(h) === 6) {
+    return h === p || ((h === '::1' || h === '0:0:0:0:0:0:0:1') && (p === '::1' || p === '0:0:0:0:0:0:0:1'));
   }
   if (p.startsWith('*.')) {
     const suffix = p.slice(1);
-    return host.endsWith(suffix) && host.length > suffix.length;
+    return h.endsWith(suffix) && h.length > suffix.length;
   }
-  return host === p;
+  return h === p;
 }
 
-function validateTargetURL(rawURL, safety) {
+function validateTargetURL(rawURL, safety, opts = {}) {
   const trimmed = String(rawURL || '').trim();
-  if (!trimmed || trimmed.startsWith('/') || trimmed.startsWith('#') || trimmed.startsWith('?') || trimmed.toLowerCase() === 'about:blank') {
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('?') || trimmed.toLowerCase() === 'about:blank') {
     return;
   }
-  const u = new URL(trimmed);
-  const host = u.hostname.toLowerCase();
+  if (trimmed.startsWith('//')) {
+    throw new Error(`safety block: protocol-relative URL "${rawURL}" is not allowed`);
+  }
+  if (trimmed.startsWith('/')) {
+    return;
+  }
+  let u;
+  try {
+    u = new URL(trimmed);
+  } catch (err) {
+    throw new Error(`invalid target URL "${rawURL}": ${err.message}`);
+  }
+  const scheme = String(u.protocol || '').toLowerCase();
+  if (scheme && scheme !== 'http:' && scheme !== 'https:') {
+    throw new Error(`safety block: disallowed URL scheme "${scheme}" in "${rawURL}"`);
+  }
+  const host = normalizeHost(u.hostname);
   if (!host) throw new Error(`Target URL ${rawURL} has empty host`);
-  for (const deny of (safety.deny_hosts || [])) {
+  if (isBlockedMetadataOrLinkLocal(host)) {
+    throw new Error(`safety block: target host "${host}" is blocked metadata/link-local address`);
+  }
+  const sf = safety || {};
+  for (const deny of (sf.deny_hosts || [])) {
     if (matchHostPattern(host, deny)) {
       throw new Error(`safety block: target host "${host}" is in deny_hosts ("${deny}")`);
     }
   }
-  const allowed = safety.allowed_hosts || [];
-  if (allowed.length > 0) {
-    const ok = allowed.some((a) => matchHostPattern(host, a));
-    if (!ok) {
+  for (const deny of (sf.enforced_deny_hosts || [])) {
+    if (matchHostPattern(host, deny)) {
+      throw new Error(`safety block: target host "${host}" is in server GOTEST_DENY_HOSTS ("${deny}")`);
+    }
+  }
+  if (!opts.denyOnly) {
+    const enforcedAllowed = sf.enforced_allowed_hosts || [];
+    if (enforcedAllowed.length > 0 && !enforcedAllowed.some((a) => matchHostPattern(host, a))) {
+      throw new Error(`safety block: target host "${host}" is not in server GOTEST_ALLOWED_HOSTS [${enforcedAllowed.join(', ')}]`);
+    }
+    const allowed = sf.allowed_hosts || [];
+    if (allowed.length > 0 && !allowed.some((a) => matchHostPattern(host, a))) {
       throw new Error(`safety block: target host "${host}" is not in allowed_hosts [${allowed.join(', ')}]`);
     }
   }
+}
+
+function hasExplicitScheme(str) {
+  const idx = str.indexOf(':');
+  if (idx <= 0) return false;
+  const slash = str.indexOf('/');
+  if (slash !== -1 && slash < idx) return false;
+  const q = str.indexOf('?');
+  if (q !== -1 && q < idx) return false;
+  return /^[A-Za-z][A-Za-z0-9+.-]*$/.test(str.slice(0, idx));
 }
 
 function resolveURL(baseURL, target, safety) {
   let t = String(target || '').trim();
   if (!t) t = '/';
   if (t.toLowerCase() === 'about:blank') return 'about:blank';
+  if (t.startsWith('//')) {
+    validateTargetURL(t, safety || {});
+  }
   let resolved;
-  if (t.startsWith('http://') || t.startsWith('https://')) {
+  if (hasExplicitScheme(t)) {
     resolved = t;
   } else {
     const base = String(baseURL || '').trim().replace(/\/+$/, '');
@@ -138,6 +426,101 @@ function resolveURL(baseURL, target, safety) {
   }
   validateTargetURL(resolved, safety || {});
   return resolved;
+}
+
+function resolveExistingRealpath(target) {
+  const cleaned = path.resolve(target);
+  try {
+    return fs.realpathSync(cleaned);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  const tail = [];
+  let cur = cleaned;
+  while (true) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return cleaned;
+    tail.unshift(path.basename(cur));
+    try {
+      const rp = fs.realpathSync(parent);
+      return path.join(rp, ...tail);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+    cur = parent;
+  }
+}
+
+function resolveSandboxedPath(rawPath, rootDir, opts = {}) {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new Error('safety block: invalid or empty file path');
+  }
+  if (!rootDir) {
+    throw new Error('safety block: sandbox root directory is not configured');
+  }
+  const absRoot = path.resolve(rootDir);
+  if (opts.mkdirRoot) {
+    fs.mkdirSync(absRoot, { recursive: true });
+  }
+  const realRoot = resolveExistingRealpath(absRoot);
+  const resolveFrom = opts.resolveFrom ? path.resolve(opts.resolveFrom) : absRoot;
+  const candidate = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(resolveFrom, trimmed);
+
+  const lexRel = path.relative(absRoot, candidate);
+  if (!lexRel || lexRel === '.' || lexRel === '..' || lexRel.startsWith('..' + path.sep) || path.isAbsolute(lexRel)) {
+    throw new Error(`safety block: path "${rawPath}" escapes sandbox directory`);
+  }
+  const realTarget = resolveExistingRealpath(candidate);
+  const realRel = path.relative(realRoot, realTarget);
+  if (!realRel || realRel === '.' || realRel === '..' || realRel.startsWith('..' + path.sep) || path.isAbsolute(realRel)) {
+    throw new Error(`safety block: symlink path "${rawPath}" escapes sandbox directory`);
+  }
+  if (opts.denyDotfiles) {
+    for (const rel of [lexRel, realRel]) {
+      for (const seg of rel.split(path.sep)) {
+        if (seg.startsWith('.')) {
+          throw new Error(`safety block: hidden path segment "${seg}" is not allowed`);
+        }
+      }
+    }
+  }
+  if (opts.allowedExts && opts.allowedExts.length > 0) {
+    const absExt = path.extname(candidate).toLowerCase();
+    const realExt = path.extname(realTarget).toLowerCase();
+    const okAbs = opts.allowedExts.some((e) => e.toLowerCase() === absExt);
+    const okReal = opts.allowedExts.some((e) => e.toLowerCase() === realExt);
+    if (!okAbs || !okReal) {
+      throw new Error(`safety block: extension "${absExt}" is not allowed (allowed: ${opts.allowedExts.join(', ')})`);
+    }
+  }
+  return candidate;
+}
+
+async function attachSafetyRoute(context, safety) {
+  await context.route('**/*', async (route) => {
+    const req = route.request();
+    const rawURL = req.url();
+    const low = String(rawURL || '').toLowerCase();
+    const isNav = req.isNavigationRequest();
+    if (low === 'about:blank') {
+      await route.continue();
+      return;
+    }
+    if (!isNav && (low.startsWith('data:') || low.startsWith('blob:'))) {
+      await route.continue();
+      return;
+    }
+    try {
+      const rtype = req.resourceType();
+      const strictAllow = isNav || rtype === 'fetch' || rtype === 'xhr' || rtype === 'websocket' || rtype === 'eventsource';
+      validateTargetURL(rawURL, safety || {}, { denyOnly: !strictAllow });
+      await validateHostDNS(rawURL, safety || {});
+      await route.continue();
+    } catch (_) {
+      await route.abort('blockedbyclient').catch(() => {});
+    }
+  });
 }
 
 function matchesAnyPattern(target, patterns) {
@@ -152,16 +535,20 @@ function stripQuotes(s) {
   return s;
 }
 
-function resolveLocator(page, selector) {
+function resolveLocator(page, selector, exact) {
   const s = String(selector || '').trim();
+  const useExact = !!exact;
+  if (s.startsWith('exact_text=')) {
+    return page.getByText(stripQuotes(s.slice(11)), { exact: true });
+  }
   if (s.startsWith('text=')) {
-    return page.getByText(stripQuotes(s.slice(5)));
+    return page.getByText(stripQuotes(s.slice(5)), useExact ? { exact: true } : undefined);
   }
   if (s.startsWith('label=')) {
-    return page.getByLabel(stripQuotes(s.slice(6)));
+    return page.getByLabel(stripQuotes(s.slice(6)), useExact ? { exact: true } : undefined);
   }
   if (s.startsWith('placeholder=')) {
-    return page.getByPlaceholder(stripQuotes(s.slice(12)));
+    return page.getByPlaceholder(stripQuotes(s.slice(12)), useExact ? { exact: true } : undefined);
   }
   if (s.startsWith('role=')) {
     const rest = s.slice(5).trim();
@@ -170,7 +557,7 @@ function resolveLocator(page, selector) {
       const role = m[1];
       const name = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : m[4]);
       if (name !== undefined) {
-        return page.getByRole(role, { name });
+        return page.getByRole(role, useExact ? { name, exact: true } : { name });
       }
       return page.getByRole(role);
     }
@@ -179,8 +566,9 @@ function resolveLocator(page, selector) {
 }
 
 class PageGuard {
-  constructor(cfg) {
+  constructor(cfg, safety) {
     this.cfg = cfg;
+    this.safety = safety || {};
     this.stepIndex = 0;
     this.stepName = '';
     this.expectedDialog = null;
@@ -304,23 +692,72 @@ class PageGuard {
     });
 
     page.on('response', (resp) => {
-      if (!this.cfg.fail_on_http_error) return;
       const status = resp.status();
+      const respURL = resp.url();
+      if (status >= 300 && status < 400) {
+        const hdrs = typeof resp.headers === 'function' ? (resp.headers() || {}) : {};
+        const loc = hdrs.location || hdrs.Location || '';
+        if (loc) {
+          try {
+            const resolvedLoc = new URL(loc, respURL).toString();
+            validateTargetURL(resolvedLoc, this.safety || {});
+          } catch (secErr) {
+            this.violations.push({
+              category: 'safety_block',
+              severity: 'critical',
+              message: secErr && secErr.message ? secErr.message : String(secErr),
+              url: loc,
+              step_index: this.stepIndex,
+              step_name: this.stepName,
+              timestamp: new Date().toISOString(),
+            });
+          }
+        }
+      }
+      if (!this.cfg.fail_on_http_error) return;
       if (status < (this.cfg.http_error_min_status || 400)) return;
       if ((this.cfg.allow_http_statuses || []).includes(status)) return;
-      const respURL = resp.url();
       if (matchesAnyPattern(respURL, this.cfg.ignore_url_patterns)) return;
-      const method = resp.request() ? resp.request().method() : '';
-      this.violations.push({
+      const req = resp.request ? resp.request() : null;
+      const method = req ? req.method() : '';
+      const violation = {
         category: 'http_error',
         severity: 'critical',
         message: `HTTP ${status} on ${method} ${respURL}`,
         url: respURL,
+        method,
         status,
         step_index: this.stepIndex,
         step_name: this.stepName,
         timestamp: new Date().toISOString(),
-      });
+      };
+      this.violations.push(violation);
+
+      const capPromise = (async () => {
+        try {
+          if (req && typeof req.postData === 'function') {
+            const postData = req.postData();
+            if (postData) violation.request_body = redactPayload(postData, 4096);
+          }
+          const headers = typeof resp.headers === 'function' ? (resp.headers() || {}) : {};
+          const ct = headers['content-type'] || headers['Content-Type'] || '';
+          if (ct) violation.content_type = ct;
+          if (ct === '' || /json|text|xml|html|javascript|form/i.test(ct)) {
+            const rawBody = await Promise.race([
+              resp.text(),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('body timeout')), 1500)),
+            ]).catch(() => '');
+            if (rawBody) {
+              const redacted = redactPayload(rawBody, 4096);
+              if (redacted) {
+                violation.response_body = redacted;
+                violation.details = redacted.slice(0, 600);
+              }
+            }
+          }
+        } catch (_) {}
+      })();
+      this.pendingPromises.push(capPromise);
     });
 
     page.on('requestfailed', (req) => {
@@ -567,13 +1004,14 @@ function safeFileName(s) {
 }
 
 async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, caseID, stepIdx, totalSteps, shotTracker) {
-  const tracker = shotTracker || { lastHash: '' };
+  const tracker = shotTracker || { lastHash: '', lastDomSig: '', lastURL: '' };
   const timeout = step.timeout_ms > 0 ? step.timeout_ms : (cfg.timeout_ms || 10000);
   const action = String(step.action || '').toLowerCase();
   const sel = interpolate(step.selector, vars);
   const val = interpolate(step.value, vars);
   const label = interpolate(step.label, vars);
   const stepTitle = step.name || `${action}${sel ? ' ' + sel : (step.url ? ' ' + step.url : '')}`;
+  const preURL = page && !page.isClosed() ? page.url() : '';
 
   if (!cfg.headless && (cfg.uat_mode || cfg.visual_highlight)) {
     await showHUD(page, stepIdx, totalSteps, stepTitle, sel);
@@ -584,7 +1022,30 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
     await waitLoadingGone(page, cfg.loading_selectors, timeout);
   }
 
-  const getLoc = () => resolveLocator(page, sel);
+  const getLoc = () => resolveLocator(page, sel, !!step.exact);
+  const getVisibleLoc = () => getLoc().filter({ visible: true }).first();
+  const resolveStepLocator = async (requireVisible) => {
+    const fbs = Array.isArray(step.fallbacks) ? step.fallbacks.map((f) => interpolate(f, vars)).filter(Boolean) : [];
+    const primary = requireVisible ? getVisibleLoc() : getLoc().first();
+    if (fbs.length === 0) {
+      return { loc: primary, usedFallback: '' };
+    }
+    const waitState = requireVisible ? 'visible' : 'attached';
+    try {
+      await primary.waitFor({ state: waitState, timeout: Math.min(timeout, 2500) });
+      return { loc: primary, usedFallback: '' };
+    } catch (primaryErr) {
+      for (const fb of fbs) {
+        try {
+          const base = resolveLocator(page, fb, !!step.exact);
+          const cand = requireVisible ? base.filter({ visible: true }).first() : base.first();
+          await cand.waitFor({ state: waitState, timeout: Math.min(timeout, 1500) });
+          return { loc: cand, usedFallback: fb };
+        } catch (_) {}
+      }
+      throw primaryErr;
+    }
+  };
   const maybeHighlight = async (loc) => {
     if (!cfg.headless && (cfg.uat_mode || cfg.visual_highlight)) {
       await highlightLocator(loc);
@@ -593,11 +1054,14 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
 
   let shotPath = '';
   let didAct = true;
+  let activeLoc = null;
+  let usedFallback = '';
 
   switch (action) {
     case 'goto': {
       const targetURL = resolveURL(cfg.base_url, interpolate(step.url, vars), cfg.safety);
       await page.goto(targetURL, { timeout, waitUntil: 'domcontentloaded' });
+      validateTargetURL(page.url(), cfg.safety);
       await page.waitForLoadState('networkidle', { timeout: Math.min(timeout, 5000) }).catch(() => {});
       await waitLoadingGone(page, cfg.loading_selectors, timeout);
       await guard.checkDOM(page);
@@ -623,6 +1087,7 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
         if (step.regex) return new RegExp(interpolate(step.regex, vars)).test(s);
         return s.includes(targetSub);
       }, { timeout });
+      validateTargetURL(page.url(), cfg.safety);
       break;
     }
     case 'wait_for_load_state': {
@@ -631,7 +1096,10 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
       break;
     }
     case 'click': {
-      const loc = getLoc().first();
+      const resolved = await resolveStepLocator(true);
+      const loc = resolved.loc;
+      usedFallback = resolved.usedFallback;
+      activeLoc = loc;
       await loc.waitFor({ state: 'visible', timeout });
       await maybeHighlight(loc);
       await loc.click({ timeout });
@@ -643,7 +1111,9 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
       break;
     }
     case 'click_if_visible': {
-      const loc = getLoc().first();
+      const resolved = await resolveStepLocator(true).catch(() => ({ loc: getVisibleLoc(), usedFallback: '' }));
+      const loc = resolved.loc;
+      usedFallback = resolved.usedFallback;
       const quickTimeout = step.timeout_ms || 1200;
       const visible = await loc.isVisible().catch(() => false);
       let ready = visible;
@@ -656,6 +1126,7 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
         }
       }
       if (ready) {
+        activeLoc = loc;
         await maybeHighlight(loc);
         await loc.click({ timeout });
         await page.waitForTimeout(150);
@@ -667,7 +1138,10 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
       break;
     }
     case 'dblclick': {
-      const loc = getLoc().first();
+      const resolved = await resolveStepLocator(true);
+      const loc = resolved.loc;
+      usedFallback = resolved.usedFallback;
+      activeLoc = loc;
       await loc.waitFor({ state: 'visible', timeout });
       await maybeHighlight(loc);
       await loc.dblclick({ timeout });
@@ -676,21 +1150,30 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
       break;
     }
     case 'fill': {
-      const loc = getLoc().first();
+      const resolved = await resolveStepLocator(true);
+      const loc = resolved.loc;
+      usedFallback = resolved.usedFallback;
+      activeLoc = loc;
       await loc.waitFor({ state: 'visible', timeout });
       await maybeHighlight(loc);
       await loc.fill(val, { timeout });
       break;
     }
     case 'type': {
-      const loc = getLoc().first();
+      const resolved = await resolveStepLocator(true);
+      const loc = resolved.loc;
+      usedFallback = resolved.usedFallback;
+      activeLoc = loc;
       await loc.waitFor({ state: 'visible', timeout });
       await maybeHighlight(loc);
       await loc.pressSequentially(val, { timeout });
       break;
     }
     case 'clear': {
-      const loc = getLoc().first();
+      const resolved = await resolveStepLocator(true);
+      const loc = resolved.loc;
+      usedFallback = resolved.usedFallback;
+      activeLoc = loc;
       await loc.waitFor({ state: 'visible', timeout });
       await loc.clear({ timeout });
       break;
@@ -698,7 +1181,10 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
     case 'press': {
       const key = interpolate(step.key || val, vars);
       if (sel) {
-        const loc = getLoc().first();
+        const resolved = await resolveStepLocator(true);
+        const loc = resolved.loc;
+        usedFallback = resolved.usedFallback;
+        activeLoc = loc;
         await loc.waitFor({ state: 'visible', timeout });
         await maybeHighlight(loc);
         await loc.press(key, { timeout });
@@ -710,7 +1196,10 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
       break;
     }
     case 'select': {
-      const loc = getLoc().first();
+      const resolved = await resolveStepLocator(true);
+      const loc = resolved.loc;
+      usedFallback = resolved.usedFallback;
+      activeLoc = loc;
       await loc.waitFor({ state: 'visible', timeout });
       await maybeHighlight(loc);
       if (label) {
@@ -723,21 +1212,30 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
       break;
     }
     case 'check': {
-      const loc = getLoc().first();
+      const resolved = await resolveStepLocator(true);
+      const loc = resolved.loc;
+      usedFallback = resolved.usedFallback;
+      activeLoc = loc;
       await loc.waitFor({ state: 'visible', timeout });
       await maybeHighlight(loc);
       await loc.check({ timeout });
       break;
     }
     case 'uncheck': {
-      const loc = getLoc().first();
+      const resolved = await resolveStepLocator(true);
+      const loc = resolved.loc;
+      usedFallback = resolved.usedFallback;
+      activeLoc = loc;
       await loc.waitFor({ state: 'visible', timeout });
       await maybeHighlight(loc);
       await loc.uncheck({ timeout });
       break;
     }
     case 'hover': {
-      const loc = getLoc().first();
+      const resolved = await resolveStepLocator(true);
+      const loc = resolved.loc;
+      usedFallback = resolved.usedFallback;
+      activeLoc = loc;
       await loc.waitFor({ state: 'visible', timeout });
       await maybeHighlight(loc);
       await loc.hover({ timeout });
@@ -745,7 +1243,10 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
     }
     case 'upload': {
       const loc = getLoc().first();
-      const files = (step.files && step.files.length > 0) ? step.files.map((f) => interpolate(f, vars)) : [val];
+      const rawFiles = (step.files && step.files.length > 0) ? step.files.map((f) => interpolate(f, vars)) : [val];
+      const files = cfg.sandbox_files
+        ? rawFiles.map((f) => resolveSandboxedPath(f, cfg.sandbox_project_dir, { denyDotfiles: true, resolveFrom: cfg.sandbox_project_dir }))
+        : rawFiles;
       await loc.setInputFiles(files, { timeout });
       break;
     }
@@ -759,7 +1260,8 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
     }
     case 'wait_for_selector': {
       const st = step.state || 'visible';
-      await getLoc().first().waitFor({ state: st, timeout });
+      const loc = st === 'visible' ? getVisibleLoc() : getLoc().first();
+      await loc.waitFor({ state: st, timeout });
       break;
     }
     case 'wait': {
@@ -772,7 +1274,7 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
       if (exp.prompt_text) exp.prompt_text = interpolate(exp.prompt_text, vars);
       guard.armExpectedDialog(exp);
       if (sel) {
-        const loc = getLoc().first();
+        const loc = getVisibleLoc();
         await loc.waitFor({ state: 'visible', timeout });
         await maybeHighlight(loc);
         await loc.click({ timeout });
@@ -783,7 +1285,7 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
     }
     case 'expect_download': {
       const dlCfg = step.download || {};
-      const loc = getLoc().first();
+      const loc = getVisibleLoc();
       await loc.waitFor({ state: 'visible', timeout });
       await maybeHighlight(loc);
       const [download] = await Promise.all([
@@ -798,7 +1300,15 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
       if (dlCfg.filename_contains && !suggested.toLowerCase().includes(interpolate(dlCfg.filename_contains, vars).toLowerCase())) {
         throw new Error(`downloaded filename "${suggested}" does not contain "${dlCfg.filename_contains}"`);
       }
-      let savedPath = dlCfg.save_path ? interpolate(dlCfg.save_path, vars) : path.join(artifactsDir, `${safeFileName(caseID)}_dl_${stepIdx}_${safeFileName(suggested)}`);
+      let savedPath;
+      if (dlCfg.save_path) {
+        const rawSavePath = interpolate(dlCfg.save_path, vars);
+        savedPath = cfg.sandbox_files
+          ? resolveSandboxedPath(rawSavePath, artifactsDir, { denyDotfiles: true, resolveFrom: artifactsDir })
+          : rawSavePath;
+      } else {
+        savedPath = path.join(artifactsDir, `${safeFileName(caseID)}_dl_${stepIdx}_${safeFileName(suggested)}`);
+      }
       fs.mkdirSync(path.dirname(savedPath), { recursive: true });
       await download.saveAs(savedPath);
       const st = fs.statSync(savedPath);
@@ -809,7 +1319,7 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
       break;
     }
     case 'expect_popup': {
-      const loc = getLoc().first();
+      const loc = getVisibleLoc();
       await loc.waitFor({ state: 'visible', timeout });
       await maybeHighlight(loc);
       const [popup] = await Promise.all([
@@ -827,7 +1337,10 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
       break;
     }
     case 'assert_visible': {
-      const loc = getLoc().first();
+      const resolved = await resolveStepLocator(true);
+      const loc = resolved.loc;
+      usedFallback = resolved.usedFallback;
+      activeLoc = loc;
       await loc.waitFor({ state: 'visible', timeout });
       await maybeHighlight(loc);
       break;
@@ -842,9 +1355,26 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
       const expExact = step.exact ? interpolate(val, vars) : '';
       const expContains = interpolate(step.contains || (!step.exact && !step.not_contains ? val : ''), vars);
       const expNotContains = interpolate(step.not_contains, vars);
+      const fbs = Array.isArray(step.fallbacks) ? step.fallbacks.map((f) => interpolate(f, vars)).filter(Boolean) : [];
       await pollUntil(async () => {
-        const loc = resolveLocator(page, targetSel).first();
-        await loc.waitFor({ state: 'attached', timeout: Math.min(timeout, 2000) });
+        let loc = resolveLocator(page, targetSel, !!step.exact).first();
+        try {
+          await loc.waitFor({ state: 'attached', timeout: Math.min(timeout, 2000) });
+        } catch (err) {
+          let found = false;
+          for (const fb of fbs) {
+            const cand = resolveLocator(page, fb, !!step.exact).first();
+            try {
+              await cand.waitFor({ state: 'attached', timeout: 800 });
+              loc = cand;
+              usedFallback = fb;
+              found = true;
+              break;
+            } catch (_) {}
+          }
+          if (!found) throw err;
+        }
+        activeLoc = loc;
         const actual = (await loc.innerText()).trim();
         if (step.exact && actual !== expExact) {
           throw new Error(`expected exact text "${expExact}", got "${actual}"`);
@@ -953,18 +1483,31 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
       break;
     }
     case 'screenshot': {
-      const outPath = path.join(artifactsDir, `${safeFileName(caseID)}_step_${stepIdx}.png`);
+      const outPath = path.join(artifactsDir, `${safeFileName(caseID)}_step_${stepIdx}.jpg`);
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      const buf = await page.screenshot({ path: outPath, fullPage: true });
+      const buf = await page.screenshot({ path: outPath, fullPage: true, type: 'jpeg', quality: 82 });
       shotPath = outPath;
       if (buf && buf.length > 0) tracker.lastHash = hashBuffer(buf);
+      tracker.lastDomSig = await getDomSig(page);
+      tracker.lastURL = page.url();
       break;
     }
     case 'save_auth_state': {
-      const statePath = interpolate(val || step.url, vars);
-      if (!statePath) throw new Error('save_auth_state requires value path');
+      const rawStatePath = interpolate(val || step.url, vars);
+      if (!rawStatePath) throw new Error('save_auth_state requires value path');
+      let statePath = rawStatePath;
+      if (cfg.sandbox_files) {
+        const authRoot = path.join(cfg.sandbox_project_dir || '', '.auth');
+        statePath = resolveSandboxedPath(rawStatePath, authRoot, {
+          denyDotfiles: true,
+          allowedExts: ['.json'],
+          resolveFrom: cfg.sandbox_project_dir || authRoot,
+          mkdirRoot: true,
+        });
+      }
       fs.mkdirSync(path.dirname(statePath), { recursive: true });
       await context.storageState({ path: statePath });
+      try { fs.chmodSync(statePath, 0o600); } catch (_) {}
       break;
     }
     default:
@@ -977,25 +1520,35 @@ async function executeStep(page, context, step, vars, guard, cfg, artifactsDir, 
     (shotMode === 'evidence' && EVIDENCE_ACTIONS.has(action) && didAct) ||
     (cfg.uat_mode && action === 'goto')
   );
-  // Capture evidence screenshot if requested, or on UI-mutating actions in evidence mode (deduped by visual hash)
+  // Capture compressed evidence screenshot if requested, or on UI-mutating actions in evidence mode (deduped)
   if ((explicitShot || evidenceShot) && !shotPath && !page.isClosed()) {
     if (action === 'fill' || action === 'type' || action === 'select' || action === 'check' || action === 'uncheck') {
       await page.waitForTimeout(60);
     }
-    const buf = await page.screenshot({ fullPage: true }).catch(() => null);
+    const postURL = page.url();
+    const samePage = preURL !== '' && postURL === preURL && action !== 'goto';
+    const isAssert = action.startsWith('assert_') || action.startsWith('expect_');
+    const hlLoc = samePage ? activeLoc : null;
+    const buf = await withTempHighlight(page, hlLoc, isAssert, () =>
+      page.screenshot({ fullPage: false, type: 'jpeg', quality: 78 }).catch(() => null)
+    );
     if (buf && buf.length > 0) {
       const h = hashBuffer(buf);
-      if (explicitShot || action === 'goto' || h !== tracker.lastHash) {
-        const outPath = path.join(artifactsDir, `${safeFileName(caseID)}_step_${stepIdx}.png`);
+      const domSig = await getDomSig(page);
+      const changed = explicitShot || action === 'goto' || postURL !== tracker.lastURL || (domSig !== '' && domSig !== tracker.lastDomSig) || h !== tracker.lastHash;
+      if (changed) {
+        const outPath = path.join(artifactsDir, `${safeFileName(caseID)}_step_${stepIdx}.jpg`);
         fs.mkdirSync(path.dirname(outPath), { recursive: true });
         fs.writeFileSync(outPath, buf);
         shotPath = outPath;
         tracker.lastHash = h;
+        tracker.lastDomSig = domSig;
+        tracker.lastURL = postURL;
       }
     }
   }
 
-  return { shotPath, armNextDialog: false };
+  return { shotPath, armNextDialog: false, usedFallback };
 }
 
 async function ensureAuthProfile(browser, cfg, profileName, vars) {
@@ -1003,7 +1556,16 @@ async function ensureAuthProfile(browser, cfg, profileName, vars) {
   if (!prof) {
     throw new Error(`auth_profile "${profileName}" not found in project.yaml`);
   }
-  const statePath = prof.storage_state;
+  let statePath = prof.storage_state;
+  if (cfg.sandbox_files && statePath) {
+    const authRoot = path.join(cfg.sandbox_project_dir || '', '.auth');
+    statePath = resolveSandboxedPath(statePath, authRoot, {
+      denyDotfiles: true,
+      allowedExts: ['.json'],
+      resolveFrom: cfg.sandbox_project_dir || authRoot,
+      mkdirRoot: true,
+    });
+  }
   const ctxOpts = {
     viewport: cfg.viewport || { width: 1280, height: 720 },
     ignoreHTTPSErrors: !!cfg.ignore_https_errors,
@@ -1015,6 +1577,7 @@ async function ensureAuthProfile(browser, cfg, profileName, vars) {
     }
     // Verify cached session is still valid
     const checkCtx = await browser.newContext(Object.assign({}, ctxOpts, { storageState: statePath }));
+    await attachSafetyRoute(checkCtx, cfg.safety);
     try {
       const p = await checkCtx.newPage();
       const target = resolveURL(cfg.base_url, prof.check_url || '/', cfg.safety);
@@ -1035,9 +1598,10 @@ async function ensureAuthProfile(browser, cfg, profileName, vars) {
 
   // Run login steps in isolated context and save storageState
   const loginCtx = await browser.newContext(ctxOpts);
+  await attachSafetyRoute(loginCtx, cfg.safety);
   try {
     const page = await loginCtx.newPage();
-    const guard = new PageGuard(cfg.default_guards);
+    const guard = new PageGuard(cfg.default_guards, cfg.safety);
     guard.attach(page);
     const steps = prof.steps || [];
     if (steps.length === 0) {
@@ -1060,6 +1624,7 @@ async function ensureAuthProfile(browser, cfg, profileName, vars) {
     if (statePath) {
       fs.mkdirSync(path.dirname(statePath), { recursive: true });
       await loginCtx.storageState({ path: statePath });
+      try { fs.chmodSync(statePath, 0o600); } catch (_) {}
     }
     return statePath;
   } finally {
@@ -1073,6 +1638,9 @@ async function runCase(browser, sharedState, tc, cfg, caseIndex = 1, totalCases 
     id: tc.id,
     name: tc.name,
     module: tc.module || '',
+    requirement_id: tc.requirement_id || '',
+    acceptance_criteria: tc.acceptance_criteria || '',
+    auth_profile: tc.auth_profile || '',
     type: 'ui',
     expected_result: tc.expected_result || '',
     status: 'failed',
@@ -1092,9 +1660,9 @@ async function runCase(browser, sharedState, tc, cfg, caseIndex = 1, totalCases 
     return caseResult;
   }
 
-  const vars = Object.assign({}, cfg.initial_vars || {}, sharedState.vars || {});
+  const vars = Object.assign({}, cfg.initial_vars || {}, sharedState.vars || {}, tc.initial_vars || {});
   const logStartOffset = tc.guards && tc.guards.disable_log_check ? 0 : getLogOffset(cfg.log_check);
-  const guard = new PageGuard(tc.effective_guards);
+  const guard = new PageGuard(tc.effective_guards, cfg.safety);
 
   let context = null;
   let page = null;
@@ -1130,6 +1698,7 @@ async function runCase(browser, sharedState, tc, cfg, caseIndex = 1, totalCases 
         ctxOpts.recordVideo = { dir: videoTmpDir, size: cfg.viewport || { width: 1280, height: 720 } };
       }
       context = await browser.newContext(ctxOpts);
+      await attachSafetyRoute(context, cfg.safety);
       if (wantTrace) {
         await context.tracing.start({ screenshots: true, snapshots: true, sources: false });
       }
@@ -1146,7 +1715,7 @@ async function runCase(browser, sharedState, tc, cfg, caseIndex = 1, totalCases 
 
     let armedFromPrev = false;
     let aborted = false;
-    const shotTracker = { lastHash: '' };
+    const shotTracker = { lastHash: '', lastDomSig: '', lastURL: '' };
 
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i];
@@ -1163,9 +1732,9 @@ async function runCase(browser, sharedState, tc, cfg, caseIndex = 1, totalCases 
           kind: 'step',
         });
         if (resp && resp.action === 'screenshot' && !page.isClosed()) {
-          const manualPath = path.join(cfg.artifacts_dir, `${safeFileName(tc.id)}_manual_${stepIdx}.png`);
+          const manualPath = path.join(cfg.artifacts_dir, `${safeFileName(tc.id)}_manual_${stepIdx}.jpg`);
           fs.mkdirSync(path.dirname(manualPath), { recursive: true });
-          await page.screenshot({ path: manualPath, fullPage: true }).catch(() => {});
+          await page.screenshot({ path: manualPath, fullPage: true, type: 'jpeg', quality: 82 }).catch(() => {});
           if (fs.existsSync(manualPath)) caseResult.screenshots.push(manualPath);
         } else if (resp && resp.action === 'quit') {
           aborted = true;
@@ -1237,6 +1806,7 @@ async function runCase(browser, sharedState, tc, cfg, caseIndex = 1, totalCases 
             nextCtxOpts.recordVideo = { dir: videoTmpDir, size: cfg.viewport || { width: 1280, height: 720 } };
           }
           context = await browser.newContext(nextCtxOpts);
+          await attachSafetyRoute(context, cfg.safety);
           if (wantTrace) {
             await context.tracing.start({ screenshots: true, snapshots: true, sources: false });
           }
@@ -1255,7 +1825,10 @@ async function runCase(browser, sharedState, tc, cfg, caseIndex = 1, totalCases 
           }
           sr.url = '';
         } else {
-          const { shotPath, armNextDialog } = await executeStep(page, context, step, vars, guard, cfg, cfg.artifacts_dir, tc.id, stepIdx, steps.length, shotTracker);
+          const { shotPath, armNextDialog, usedFallback } = await executeStep(page, context, step, vars, guard, cfg, cfg.artifacts_dir, tc.id, stepIdx, steps.length, shotTracker);
+          if (usedFallback) {
+            sr.used_fallback = usedFallback;
+          }
           if (step.save_as && Object.prototype.hasOwnProperty.call(vars, step.save_as)) {
             sharedState.vars[step.save_as] = vars[step.save_as];
           }
@@ -1291,19 +1864,21 @@ async function runCase(browser, sharedState, tc, cfg, caseIndex = 1, totalCases 
 
       if (sr.status === 'failed') {
         if (!page.isClosed()) {
-          const failBuf = await page.screenshot({ fullPage: true }).catch(() => null);
+          const failBuf = await page.screenshot({ fullPage: true, type: 'jpeg', quality: 82 }).catch(() => null);
           if (failBuf && failBuf.length > 0) {
             if (sr.screenshot) {
               const prevIdx = caseResult.screenshots.lastIndexOf(sr.screenshot);
               if (prevIdx !== -1) caseResult.screenshots.splice(prevIdx, 1);
               try { fs.unlinkSync(sr.screenshot); } catch (_) {}
             }
-            const failShot = path.join(cfg.artifacts_dir, `${safeFileName(tc.id)}_fail_step_${stepIdx}.png`);
+            const failShot = path.join(cfg.artifacts_dir, `${safeFileName(tc.id)}_fail_step_${stepIdx}.jpg`);
             fs.mkdirSync(path.dirname(failShot), { recursive: true });
             fs.writeFileSync(failShot, failBuf);
             sr.screenshot = failShot;
             caseResult.screenshots.push(failShot);
             shotTracker.lastHash = hashBuffer(failBuf);
+            shotTracker.lastDomSig = await getDomSig(page);
+            shotTracker.lastURL = page.url();
           }
         }
         caseResult.steps.push(sr);
@@ -1372,9 +1947,9 @@ async function runCase(browser, sharedState, tc, cfg, caseIndex = 1, totalCases 
     if (!caseResult.error && caseResult.guard_violations.length > 0) {
       caseResult.error = caseResult.guard_violations.map((v) => v.message).join('; ');
       if (!page.isClosed()) {
-        const failShot = path.join(cfg.artifacts_dir, `${safeFileName(tc.id)}_fail_guard.png`);
+        const failShot = path.join(cfg.artifacts_dir, `${safeFileName(tc.id)}_fail_guard.jpg`);
         fs.mkdirSync(path.dirname(failShot), { recursive: true });
-        await page.screenshot({ path: failShot, fullPage: true }).catch(() => {});
+        await page.screenshot({ path: failShot, fullPage: true, type: 'jpeg', quality: 82 }).catch(() => {});
         if (fs.existsSync(failShot)) {
           caseResult.screenshots.push(failShot);
         }
@@ -1385,15 +1960,20 @@ async function runCase(browser, sharedState, tc, cfg, caseIndex = 1, totalCases 
 
     const shotMode = String(cfg.screenshot_mode || '').toLowerCase();
     if (caseResult.status === 'passed' && (shotMode === 'evidence' || shotMode === 'all_steps') && page && !page.isClosed()) {
-      const passBuf = await page.screenshot({ fullPage: true }).catch(() => null);
-      if (passBuf && passBuf.length > 0) {
-        const passHash = hashBuffer(passBuf);
-        if (caseResult.screenshots.length === 0 || passHash !== shotTracker.lastHash) {
+      const domSig = await getDomSig(page);
+      const curURL = page.url();
+      const needsFinal = caseResult.screenshots.length === 0 || curURL !== shotTracker.lastURL || (domSig !== '' && domSig !== shotTracker.lastDomSig);
+      if (needsFinal) {
+        const passBuf = await page.screenshot({ fullPage: false, type: 'jpeg', quality: 78 }).catch(() => null);
+        if (passBuf && passBuf.length > 0) {
+          const passHash = hashBuffer(passBuf);
           const lastStep = caseResult.steps.length > 0 ? caseResult.steps[caseResult.steps.length - 1] : null;
-          const passShot = path.join(cfg.artifacts_dir, `${safeFileName(tc.id)}_pass_final.png`);
+          const passShot = path.join(cfg.artifacts_dir, `${safeFileName(tc.id)}_pass_final.jpg`);
           fs.mkdirSync(path.dirname(passShot), { recursive: true });
           fs.writeFileSync(passShot, passBuf);
           shotTracker.lastHash = passHash;
+          shotTracker.lastDomSig = domSig;
+          shotTracker.lastURL = curURL;
           if (lastStep && !lastStep.screenshot) {
             lastStep.screenshot = passShot;
           }
@@ -1464,14 +2044,21 @@ async function runCase(browser, sharedState, tc, cfg, caseIndex = 1, totalCases 
   if (job.chrome_path) launchOpts.executablePath = job.chrome_path;
   else if (job.chrome_channel) launchOpts.channel = job.chrome_channel;
   if (job.slow_mo_ms > 0) launchOpts.slowMo = job.slow_mo_ms;
+  if (process.platform === 'linux') {
+    const args = ['--disable-dev-shm-usage'];
+    if (process.env.GOTEST_CHROME_NO_SANDBOX === 'true' || fs.existsSync('/.dockerenv')) {
+      args.push('--no-sandbox', '--disable-setuid-sandbox');
+    }
+    launchOpts.args = args;
+  }
 
   fs.mkdirSync(job.artifacts_dir, { recursive: true });
 
   const browser = await pw.chromium.launch(launchOpts);
-  const sharedState = { context: null, page: null, authProfile: '', vars: {} };
+  const sharedState = { context: null, page: null, authProfile: '', vars: Object.assign({}, job.initial_vars || {}) };
   try {
     if (job.mode === 'auth_login') {
-      const statePath = await ensureAuthProfile(browser, job, job.auth_profile_name, job.initial_vars || {});
+      const statePath = await ensureAuthProfile(browser, job, job.auth_profile_name, sharedState.vars);
       emit({ type: 'result', status: 'passed', storage_state: statePath, duration_ms: Date.now() - startAll });
       return;
     }
@@ -1505,7 +2092,7 @@ async function runCase(browser, sharedState, tc, cfg, caseIndex = 1, totalCases 
         break;
       }
     }
-    emit({ type: 'result', cases: results, duration_ms: Date.now() - startAll });
+    emit({ type: 'result', cases: results, exported_vars: sharedState.vars, duration_ms: Date.now() - startAll });
   } finally {
     if (sharedState.context) {
       await sharedState.context.close().catch(() => {});

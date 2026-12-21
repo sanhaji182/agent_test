@@ -6,6 +6,7 @@ package junit
 import (
 	"encoding/xml"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-go-golems/gotest-agent/internal/agent"
@@ -97,31 +98,80 @@ func Generate(run *agent.TestRun) (*TestSuites, error) {
 		return ts, nil
 	}
 
-	// Build test cases from failures + passed count
+	// Build test cases: prefer detailed CaseResult list when available, else fall back to summary counters
 	var cases []TestCase
 	failCount := 0
+	var totalTimeSec float64
 
-	for _, f := range run.RunResult.Failures {
-		failCount++
-		cases = append(cases, TestCase{
-			Name:      f.Test,
-			ClassName: "gotest-agent",
-			Time:      0,
-			Failure: &Failure{
-				Message: f.Message,
-				Type:    "AssertionError",
-				Content: f.Message,
-			},
-		})
-	}
+	if len(run.RunResult.Cases) > 0 {
+		for _, c := range run.RunResult.Cases {
+			cls := strings.TrimSpace(c.Module)
+			if cls == "" {
+				cls = "gotest-agent." + strings.ToLower(strings.TrimSpace(c.Type))
+			}
+			tc := TestCase{
+				Name:      c.Name,
+				ClassName: cls,
+				Time:      float64(c.DurationMs) / 1000.0,
+			}
+			if tc.Name == "" {
+				tc.Name = c.ID
+			}
+			if c.RequirementID != "" {
+				tc.SystemOut = fmt.Sprintf("requirement_id=%s assertions=%d", c.RequirementID, c.AssertionCount)
+			}
+			if !strings.EqualFold(c.Status, "passed") {
+				failCount++
+				errType := "AssertionError"
+				var detailLines []string
+				if c.Error != "" {
+					detailLines = append(detailLines, c.Error)
+				}
+				for i, g := range c.GuardViolations {
+					if i == 0 && g.Category != "" {
+						errType = g.Category
+					}
+					detailLines = append(detailLines, fmt.Sprintf("[%s] %s (%s)", g.Category, g.Message, g.URL))
+				}
+				content := strings.Join(detailLines, "\n")
+				msg := c.Error
+				if msg == "" {
+					msg = content
+				}
+				tc.Failure = &Failure{
+					Message: msg,
+					Type:    errType,
+					Content: content,
+				}
+			}
+			cases = append(cases, tc)
+		}
+		if run.RunResult.DurationMs > 0 {
+			totalTimeSec = float64(run.RunResult.DurationMs) / 1000.0
+		}
+	} else {
+		for _, f := range run.RunResult.Failures {
+			failCount++
+			cases = append(cases, TestCase{
+				Name:      f.Test,
+				ClassName: "gotest-agent",
+				Time:      float64(f.DurationMs) / 1000.0,
+				Failure: &Failure{
+					Message: f.Message,
+					Type:    "AssertionError",
+					Content: f.Message,
+				},
+			})
+		}
 
-	// Add passed test cases (synthetic — we don't have individual names)
-	for i := 0; i < run.RunResult.Passed; i++ {
-		cases = append(cases, TestCase{
-			Name:      fmt.Sprintf("test_passed_%d", i+1),
-			ClassName: "gotest-agent",
-			Time:      0,
-		})
+		// Add passed test cases (synthetic — no per-case detail in legacy summary mode)
+		for i := 0; i < run.RunResult.Passed; i++ {
+			cases = append(cases, TestCase{
+				Name:      fmt.Sprintf("test_passed_%d", i+1),
+				ClassName: "gotest-agent",
+				Time:      0,
+			})
+		}
 	}
 
 	// If run failed but no individual failures recorded, add an error case
@@ -148,7 +198,7 @@ func Generate(run *agent.TestRun) (*TestSuites, error) {
 		Failures:  run.RunResult.Failed,
 		Errors:    0,
 		Skipped:   0,
-		Time:      0,
+		Time:      totalTimeSec,
 		Timestamp: ts.Timestamp,
 		TestCases: cases,
 	}
@@ -160,6 +210,7 @@ func Generate(run *agent.TestRun) (*TestSuites, error) {
 	ts.Suites = []TestSuite{suite}
 	ts.Tests = total
 	ts.Failures = run.RunResult.Failed
+	ts.Time = totalTimeSec
 	if suite.Errors > 0 {
 		ts.Errors = suite.Errors
 	}

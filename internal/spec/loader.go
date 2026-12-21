@@ -282,6 +282,7 @@ func normalizeCaseSpec(c *TestCaseSpec, path string, idx int) {
 	if c.Strict == nil {
 		c.Strict = BoolPtr(true)
 	}
+	AnnotateCaseSpec(c)
 }
 
 // FilterCases filters cases by optional ID, module, tag, and type.

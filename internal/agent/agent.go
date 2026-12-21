@@ -25,6 +25,7 @@ type State string
 
 const (
 	StateIdle          State = "idle"           // Belum dimulai
+	StateQueued        State = "queued"         // Menunggu antrian eksekusi FIFO
 	StateAnalyzing     State = "analyzing"      // Sedang menganalisis kode
 	StatePlanGenerated State = "plan_generated" // Test plan sudah dibuat
 	StateWritingTests  State = "writing_tests"  // Sedang menulis file test
@@ -83,8 +84,9 @@ type RunResult struct {
 	Cases           []CaseResult     `json:"cases,omitempty"`
 	GuardViolations []GuardViolation `json:"guard_violations,omitempty"`
 	APILogs         []APILogEntry    `json:"api_logs,omitempty"`
-	TracePath       string           `json:"trace_path,omitempty"`
-	ReportPath      string           `json:"report_path,omitempty"`
+	TracePath       string            `json:"trace_path,omitempty"`
+	ReportPath      string            `json:"report_path,omitempty"`
+	ExportedVars    map[string]string `json:"-"`
 }
 
 // Failure menyimpan detail test yang gagal

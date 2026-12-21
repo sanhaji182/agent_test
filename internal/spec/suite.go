@@ -112,6 +112,49 @@ func DiscoverSuites(projectDir string) ([]*TestSuiteSpec, error) {
 	return out, nil
 }
 
+// FindSuiteByID locates a suite by exact or case-insensitive ID.
+func FindSuiteByID(suites []*TestSuiteSpec, id string) *TestSuiteSpec {
+	return findSuiteByID(suites, id)
+}
+
+// SelectCasesInOrder returns cases matching ids in the exact order given.
+// Dataset row IDs (e.g. case_id__row2) resolve back to their parent case ID without duplicating it.
+func SelectCasesInOrder(allCases []*TestCaseSpec, ids []string) []*TestCaseSpec {
+	byID := make(map[string]*TestCaseSpec, len(allCases)*2)
+	for _, c := range allCases {
+		byID[c.ID] = c
+		byID[strings.ToLower(c.ID)] = c
+	}
+	selected := make([]*TestCaseSpec, 0, len(ids))
+	seenDatasetParents := make(map[string]bool)
+	for _, cid := range ids {
+		trimmed := strings.TrimSpace(cid)
+		if trimmed == "" {
+			continue
+		}
+		if c, ok := byID[trimmed]; ok {
+			selected = append(selected, c)
+			continue
+		}
+		if c, ok := byID[strings.ToLower(trimmed)]; ok {
+			selected = append(selected, c)
+			continue
+		}
+		if idx := strings.LastIndex(trimmed, "__row"); idx > 0 {
+			baseID := trimmed[:idx]
+			c := byID[baseID]
+			if c == nil {
+				c = byID[strings.ToLower(baseID)]
+			}
+			if c != nil && !seenDatasetParents[c.ID] {
+				seenDatasetParents[c.ID] = true
+				selected = append(selected, c)
+			}
+		}
+	}
+	return selected
+}
+
 func findSuiteByID(suites []*TestSuiteSpec, id string) *TestSuiteSpec {
 	trimmed := strings.TrimSpace(id)
 	for _, s := range suites {

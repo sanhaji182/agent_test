@@ -1,6 +1,8 @@
 // Package spec loads, validates, and interpolates declarative UI and API test specifications.
 package spec
 
+import "strings"
+
 // ProjectConfig holds project-level execution, browser, safety, guard, and auth settings.
 type ProjectConfig struct {
 	Name         string                 `yaml:"name" json:"name"`
@@ -15,8 +17,10 @@ type ProjectConfig struct {
 
 // SafetyConfig enforces allow/deny host rules before any browser navigation or HTTP request.
 type SafetyConfig struct {
-	AllowedHosts []string `yaml:"allowed_hosts" json:"allowed_hosts,omitempty"`
-	DenyHosts    []string `yaml:"deny_hosts" json:"deny_hosts,omitempty"`
+	AllowedHosts         []string `yaml:"allowed_hosts" json:"allowed_hosts,omitempty"`
+	DenyHosts            []string `yaml:"deny_hosts" json:"deny_hosts,omitempty"`
+	EnforcedAllowedHosts []string `yaml:"-" json:"enforced_allowed_hosts,omitempty"`
+	EnforcedDenyHosts    []string `yaml:"-" json:"enforced_deny_hosts,omitempty"`
 }
 
 // ViewportConfig specifies browser viewport dimensions.
@@ -80,19 +84,26 @@ type LogCheckConfig struct {
 
 // TestCaseSpec represents a single deterministic UI or API test case.
 type TestCaseSpec struct {
-	ID             string           `yaml:"id" json:"id"`
-	Name           string           `yaml:"name" json:"name"`
-	Module         string           `yaml:"module,omitempty" json:"module,omitempty"`
-	Type           string           `yaml:"type,omitempty" json:"type,omitempty"` // ui | api
-	Tags           []string         `yaml:"tags,omitempty" json:"tags,omitempty"`
-	AuthProfile    string           `yaml:"auth_profile,omitempty" json:"auth_profile,omitempty"`
-	ExportVars     []string         `yaml:"export_vars,omitempty" json:"export_vars,omitempty"`
-	Strict         *bool            `yaml:"strict,omitempty" json:"strict,omitempty"`
-	ExpectedResult string           `yaml:"expected_result,omitempty" json:"expected_result,omitempty"`
-	FilePath       string           `yaml:"-" json:"file_path,omitempty"`
-	Guards         *GuardOverrides  `yaml:"guards,omitempty" json:"guards,omitempty"`
-	Steps          []Step           `yaml:"steps,omitempty" json:"steps,omitempty"`
-	Requests       []APIRequestSpec `yaml:"requests,omitempty" json:"requests,omitempty"`
+	ID                 string              `yaml:"id" json:"id"`
+	Name               string              `yaml:"name" json:"name"`
+	Module             string              `yaml:"module,omitempty" json:"module,omitempty"`
+	Type               string              `yaml:"type,omitempty" json:"type,omitempty"` // ui | api
+	Tags               []string            `yaml:"tags,omitempty" json:"tags,omitempty"`
+	RequirementID      string              `yaml:"requirement_id,omitempty" json:"requirement_id,omitempty"`
+	AcceptanceCriteria string              `yaml:"acceptance_criteria,omitempty" json:"acceptance_criteria,omitempty"`
+	AuthProfile        string              `yaml:"auth_profile,omitempty" json:"auth_profile,omitempty"`
+	ExportVars         []string            `yaml:"export_vars,omitempty" json:"export_vars,omitempty"`
+	Dataset            []map[string]string `yaml:"dataset,omitempty" json:"dataset,omitempty"`
+	DatasetFile        string              `yaml:"dataset_file,omitempty" json:"dataset_file,omitempty"`
+	DatasetVars        map[string]string   `yaml:"-" json:"dataset_vars,omitempty"`
+	AssertionCount     int                 `yaml:"-" json:"assertion_count"`
+	HasLiteralSecret   bool                `yaml:"-" json:"has_literal_secret,omitempty"`
+	Strict             *bool               `yaml:"strict,omitempty" json:"strict,omitempty"`
+	ExpectedResult     string              `yaml:"expected_result,omitempty" json:"expected_result,omitempty"`
+	FilePath           string              `yaml:"-" json:"file_path,omitempty"`
+	Guards             *GuardOverrides     `yaml:"guards,omitempty" json:"guards,omitempty"`
+	Steps              []Step              `yaml:"steps,omitempty" json:"steps,omitempty"`
+	Requests           []APIRequestSpec    `yaml:"requests,omitempty" json:"requests,omitempty"`
 }
 
 // MultiCaseFile supports multiple cases in a single YAML/JSON spec file.
@@ -105,8 +116,10 @@ type Step struct {
 	Name          string               `yaml:"name,omitempty" json:"name,omitempty"`
 	Action        string               `yaml:"action" json:"action"`
 	Profile       string               `yaml:"profile,omitempty" json:"profile,omitempty"`
+	Call          string               `yaml:"call,omitempty" json:"call,omitempty"`
 	URL           string               `yaml:"url,omitempty" json:"url,omitempty"`
 	Selector      string               `yaml:"selector,omitempty" json:"selector,omitempty"`
+	Fallbacks     []string             `yaml:"fallbacks,omitempty" json:"fallbacks,omitempty"`
 	Value         string               `yaml:"value,omitempty" json:"value,omitempty"`
 	Label         string               `yaml:"label,omitempty" json:"label,omitempty"`
 	Index         *int                 `yaml:"index,omitempty" json:"index,omitempty"`
@@ -129,6 +142,7 @@ type Step struct {
 	ExpectDialog  *DialogExpectation   `yaml:"expect_dialog,omitempty" json:"expect_dialog,omitempty"`
 	Download      *DownloadExpectation `yaml:"download,omitempty" json:"download,omitempty"`
 	PopupSteps    []Step               `yaml:"popup_steps,omitempty" json:"popup_steps,omitempty"`
+	Secret        bool                 `yaml:"-" json:"secret,omitempty"`
 }
 
 // DialogExpectation declares an expected JS alert/confirm/prompt dialog.
@@ -206,3 +220,95 @@ func BoolPtr(v bool) *bool { return &v }
 
 // IntPtr returns a pointer to an int value.
 func IntPtr(v int) *int { return &v }
+
+// IsBusinessAssertionAction returns true if the UI step action performs an explicit business/UX verification.
+func IsBusinessAssertionAction(action string) bool {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "assert_text", "assert_visible", "assert_hidden", "assert_value",
+		"assert_url", "assert_title", "assert_count", "assert_attribute",
+		"expect_dialog", "expect_download":
+		return true
+	default:
+		return false
+	}
+}
+
+// CountCaseAssertions counts explicit UI assertions and API response assertions in a TestCaseSpec.
+func CountCaseAssertions(tc *TestCaseSpec) int {
+	if tc == nil {
+		return 0
+	}
+	count := 0
+	for _, s := range tc.Steps {
+		if IsBusinessAssertionAction(s.Action) {
+			count++
+		}
+		for _, ps := range s.PopupSteps {
+			if IsBusinessAssertionAction(ps.Action) {
+				count++
+			}
+		}
+	}
+	for _, req := range tc.Requests {
+		a := req.Assert
+		if a.Status != nil || len(a.StatusIn) > 0 {
+			count++
+		}
+		if a.MaxLatencyMs > 0 {
+			count++
+		}
+		count += len(a.Headers) + len(a.HeadersContain) + len(a.JSON) + len(a.BodyContains) + len(a.BodyNotContains)
+	}
+	return count
+}
+
+// IsPlaceholderValue returns true if v is empty or uses ${VAR} / {{var}} interpolation syntax.
+func IsPlaceholderValue(v string) bool {
+	t := strings.TrimSpace(v)
+	if t == "" {
+		return true
+	}
+	if strings.HasPrefix(t, "${") && strings.HasSuffix(t, "}") {
+		return true
+	}
+	if strings.HasPrefix(t, "{{") && strings.HasSuffix(t, "}}") {
+		return true
+	}
+	return false
+}
+
+// HasLiteralPassword reports whether any fill/type step in tc appears to hold a literal non-placeholder password.
+func HasLiteralPassword(tc *TestCaseSpec) bool {
+	if tc == nil {
+		return false
+	}
+	for _, s := range tc.Steps {
+		act := strings.ToLower(strings.TrimSpace(s.Action))
+		if act != "fill" && act != "type" {
+			continue
+		}
+		if IsPlaceholderValue(s.Value) {
+			continue
+		}
+		if s.Secret {
+			return true
+		}
+		hint := strings.ToLower(s.Selector + " " + s.Name)
+		if strings.Contains(hint, "password") ||
+			strings.Contains(hint, "passwd") ||
+			strings.Contains(hint, "pwd") ||
+			strings.Contains(hint, "sandi") {
+			return true
+		}
+	}
+	return false
+}
+
+// AnnotateCaseSpec computes non-persisted inspection metadata on tc.
+func AnnotateCaseSpec(tc *TestCaseSpec) {
+	if tc == nil {
+		return
+	}
+	tc.AssertionCount = CountCaseAssertions(tc)
+	tc.HasLiteralSecret = HasLiteralPassword(tc)
+}

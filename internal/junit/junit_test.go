@@ -277,3 +277,61 @@ func TestGenerateXML_RoundTrip(t *testing.T) {
 		t.Fatalf("test cases = %d, want 12", len(parsed.Suites[0].TestCases))
 	}
 }
+
+func TestGenerate_WithLiteCases(t *testing.T) {
+	run := &agent.TestRun{
+		ID:          "run-lite-1",
+		ProjectPath: "http://127.0.0.1:8082",
+		Mode:        "headless",
+		State:       agent.StateFailed,
+		RunResult: &agent.RunResult{
+			Passed:     1,
+			Failed:     1,
+			Total:      2,
+			DurationMs: 2500,
+			Cases: []agent.CaseResult{
+				{
+					ID:             "case_pass",
+					Name:           "Dasbor Paket",
+					Module:         "dasbor",
+					RequirementID:  "REQ-1",
+					AssertionCount: 2,
+					Type:           "ui",
+					Status:         "passed",
+					DurationMs:     1000,
+				},
+				{
+					ID:         "case_fail",
+					Name:       "Simpan Usulan",
+					Module:     "usulan",
+					Type:       "ui",
+					Status:     "failed",
+					DurationMs: 1500,
+					Error:      "HTTP 500 on POST /simpan",
+					GuardViolations: []agent.GuardViolation{
+						{Category: "http_error", Message: "HTTP 500 on POST /simpan", URL: "http://127.0.0.1:8082/simpan"},
+					},
+				},
+			},
+		},
+	}
+
+	ts, err := Generate(run)
+	if err != nil {
+		t.Fatalf("Generate lite: %v", err)
+	}
+	if len(ts.Suites) != 1 || len(ts.Suites[0].TestCases) != 2 {
+		t.Fatalf("unexpected suite testcases: %+v", ts)
+	}
+	tc0 := ts.Suites[0].TestCases[0]
+	tc1 := ts.Suites[0].TestCases[1]
+	if tc0.Name != "Dasbor Paket" || tc0.ClassName != "dasbor" || tc0.Time != 1.0 {
+		t.Fatalf("unexpected passed testcase: %+v", tc0)
+	}
+	if !strings.Contains(tc0.SystemOut, "requirement_id=REQ-1") {
+		t.Fatalf("expected requirement_id in system-out, got %q", tc0.SystemOut)
+	}
+	if tc1.Name != "Simpan Usulan" || tc1.Failure == nil || tc1.Failure.Type != "http_error" {
+		t.Fatalf("unexpected failed testcase: %+v", tc1)
+	}
+}

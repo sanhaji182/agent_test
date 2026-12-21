@@ -31,6 +31,9 @@ func ValidateCaseSpec(c *TestCaseSpec) error {
 	c.ID = strings.TrimSpace(c.ID)
 	c.Name = strings.TrimSpace(c.Name)
 	c.Module = strings.TrimSpace(c.Module)
+	c.RequirementID = strings.TrimSpace(c.RequirementID)
+	c.AcceptanceCriteria = strings.TrimSpace(c.AcceptanceCriteria)
+	c.DatasetFile = strings.TrimSpace(c.DatasetFile)
 	c.AuthProfile = strings.TrimSpace(c.AuthProfile)
 	c.ExpectedResult = strings.TrimSpace(c.ExpectedResult)
 	if c.ID == "" {
@@ -101,10 +104,17 @@ func cleanCaseForMarshal(c *TestCaseSpec) {
 	if len(c.ExportVars) == 0 {
 		c.ExportVars = nil
 	}
+	if len(c.Dataset) == 0 {
+		c.Dataset = nil
+	}
 	if len(c.Steps) == 0 {
 		c.Steps = nil
 	} else {
 		for i := range c.Steps {
+			c.Steps[i].Secret = false
+			if len(c.Steps[i].Fallbacks) == 0 {
+				c.Steps[i].Fallbacks = nil
+			}
 			if len(c.Steps[i].Files) == 0 {
 				c.Steps[i].Files = nil
 			}

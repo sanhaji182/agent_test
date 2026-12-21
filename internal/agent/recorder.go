@@ -23,16 +23,21 @@ var embeddedPWRecorderJS string
 
 // RecordOptions configures a Katalon-style interactive Chrome recording session.
 type RecordOptions struct {
-	TargetURL       string
-	CaseID          string
-	CaseName        string
-	Module          string
-	ChromePath      string
-	StorageState    string
-	BaseURL         string
-	SkipInitialGoto bool
-	Safety          spec.SafetyConfig
-	OnStep          func(step spec.Step, count int)
+	TargetURL               string
+	CaseID                  string
+	CaseName                string
+	Module                  string
+	ChromePath              string
+	IgnoreProjectChromePath bool
+	StorageState            string
+	BaseURL                 string
+	SkipInitialGoto         bool
+	ViewportWidth           int
+	ViewportHeight          int
+	Headless                bool
+	RecordPasswords         bool
+	Safety                  spec.SafetyConfig
+	OnStep                  func(step spec.Step, count int)
 }
 
 // RecorderSession represents an active interactive recording session.
@@ -60,7 +65,11 @@ func StartRecorder(ctx context.Context, opts RecordOptions) (*RecorderSession, e
 	if pwCore == "" {
 		return nil, fmt.Errorf("playwright-core not found locally")
 	}
-	chromePath, chromeChannel := DetectChromePath(opts.ChromePath)
+	preferredChrome := opts.ChromePath
+	if opts.IgnoreProjectChromePath {
+		preferredChrome = strings.TrimSpace(os.Getenv("GOTEST_CHROME_PATH"))
+	}
+	chromePath, chromeChannel := DetectChromePath(preferredChrome)
 
 	tmpDir, err := os.MkdirTemp("", "gotest-rec-*")
 	if err != nil {
@@ -79,6 +88,10 @@ func StartRecorder(ctx context.Context, opts RecordOptions) (*RecorderSession, e
 		"storage_state":     opts.StorageState,
 		"base_url":          opts.BaseURL,
 		"skip_initial_goto": opts.SkipInitialGoto,
+		"viewport_width":    opts.ViewportWidth,
+		"viewport_height":   opts.ViewportHeight,
+		"headless":          opts.Headless,
+		"record_passwords":  opts.RecordPasswords,
 	})
 	cfgPath := filepath.Join(tmpDir, "rec.json")
 	if err := os.WriteFile(cfgPath, cfgBytes, 0600); err != nil {
@@ -87,6 +100,7 @@ func StartRecorder(ctx context.Context, opts RecordOptions) (*RecorderSession, e
 	}
 
 	cmd := exec.CommandContext(ctx, nodePath, jsPath, cfgPath)
+	cmd.Env = scrubServerEnv(os.Environ())
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		os.RemoveAll(tmpDir)
@@ -121,11 +135,12 @@ func StartRecorder(ctx context.Context, opts RecordOptions) (*RecorderSession, e
 				continue
 			}
 			var msg struct {
-				Type  string      `json:"type"`
-				Step  spec.Step   `json:"step"`
-				Count int         `json:"count"`
-				Steps []spec.Step `json:"steps"`
-				Error string      `json:"error"`
+				Type        string      `json:"type"`
+				Step        spec.Step   `json:"step"`
+				Count       int         `json:"count"`
+				ReplaceLast int         `json:"replace_last"`
+				Steps       []spec.Step `json:"steps"`
+				Error       string      `json:"error"`
 			}
 			if err := json.Unmarshal([]byte(line), &msg); err != nil {
 				continue
@@ -133,10 +148,25 @@ func StartRecorder(ctx context.Context, opts RecordOptions) (*RecorderSession, e
 			switch msg.Type {
 			case "step":
 				sess.mu.Lock()
+				for i := 0; i < msg.ReplaceLast && len(sess.steps) > 0; i++ {
+					sess.steps = sess.steps[:len(sess.steps)-1]
+				}
 				sess.steps = append(sess.steps, msg.Step)
 				sess.mu.Unlock()
 				if opts.OnStep != nil {
 					opts.OnStep(msg.Step, msg.Count)
+				}
+			case "sync":
+				sess.mu.Lock()
+				if msg.Steps != nil {
+					sess.steps = msg.Steps
+				} else {
+					sess.steps = []spec.Step{}
+				}
+				stepCnt := len(sess.steps)
+				sess.mu.Unlock()
+				if opts.OnStep != nil {
+					opts.OnStep(spec.Step{Action: "sync"}, stepCnt)
 				}
 			case "done":
 				sess.mu.Lock()

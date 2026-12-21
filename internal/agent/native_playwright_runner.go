@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,26 +23,34 @@ var embeddedPWWorkerJS string
 
 // PlaywrightOptions configures native Chrome execution without Docker or browser downloads.
 type PlaywrightOptions struct {
-	Headless        bool
-	SlowMoMs        int
-	ChromePath      string
-	ArtifactsDir    string
-	RecordVideo     bool
-	RecordTrace     bool
-	LiveStream      bool
-	ScreenshotMode  string
-	UATMode         bool
-	VisualHighlight bool
-	PauseOnFail     bool
-	StepInteractive bool
-	KeepSession     bool
-	FailFast        bool
-	StrictMode      bool
-	BaseURLOverride string
-	DisableLogCheck bool
-	StepPromptFn    func(stepIdx, total int, label string, kind string) string
-	OnStepEvent     func(evt StepEvent)
-	LLM             LLM
+	Headless                bool
+	SlowMoMs                int
+	ChromePath              string
+	IgnoreProjectChromePath bool
+	SandboxFiles            bool
+	IsolatedEnv             bool
+	GlobalDenyHosts         []string
+	GlobalAllowedHosts      []string
+	RequireAllowedHosts     bool
+	LogCheckAllowedDirs     []string
+	ArtifactsDir            string
+	RecordVideo             bool
+	RecordTrace             bool
+	LiveStream              bool
+	ScreenshotMode          string
+	UATMode                 bool
+	VisualHighlight         bool
+	PauseOnFail             bool
+	StepInteractive         bool
+	KeepSession             bool
+	FailFast                bool
+	StrictMode              bool
+	BaseURLOverride         string
+	DisableLogCheck         bool
+	InitialVars             map[string]string
+	StepPromptFn            func(stepIdx, total int, label string, kind string) string
+	OnStepEvent             func(evt StepEvent)
+	LLM                     LLM
 }
 
 // NewNativePlaywrightRunner creates a configured Lite Native PlaywrightRunner.
@@ -156,15 +165,24 @@ func (r *PlaywrightRunner) RunAuthProfile(ctx context.Context, project *spec.Pro
 	if project == nil {
 		return fmt.Errorf("project config is required")
 	}
-	prof, ok := project.AuthProfiles[profileName]
-	if !ok {
-		return fmt.Errorf("auth_profile %q not found in project %q", profileName, project.Name)
+	effectiveProj := *project
+	if r.opts.BaseURLOverride != "" {
+		effectiveProj.BaseURL = r.opts.BaseURLOverride
 	}
-	if err := validateCaseURLsSafety(project, []*spec.TestCaseSpec{{Steps: prof.Steps}}); err != nil {
+	effectiveProj.Safety = spec.ApplyGlobalSafety(effectiveProj.Safety, r.opts.GlobalDenyHosts, r.opts.GlobalAllowedHosts)
+	if r.opts.RequireAllowedHosts && len(effectiveProj.Safety.AllowedHosts) == 0 && len(effectiveProj.Safety.EnforcedAllowedHosts) == 0 {
+		return fmt.Errorf("safety block: allowed_hosts is required in server mode")
+	}
+
+	prof, ok := effectiveProj.AuthProfiles[profileName]
+	if !ok {
+		return fmt.Errorf("auth_profile %q not found in project %q", profileName, effectiveProj.Name)
+	}
+	if err := validateCaseURLsSafety(&effectiveProj, []*spec.TestCaseSpec{{Steps: prof.Steps}}); err != nil {
 		return err
 	}
 
-	job, err := r.buildWorkerJob(project, nil, "auth_login", profileName)
+	job, err := r.buildWorkerJob(&effectiveProj, nil, "auth_login", profileName)
 	if err != nil {
 		return err
 	}
@@ -208,6 +226,10 @@ func (r *PlaywrightRunner) RunSpecSuite(ctx context.Context, project *spec.Proje
 	if r.opts.BaseURLOverride != "" {
 		effectiveProj.BaseURL = r.opts.BaseURLOverride
 	}
+	effectiveProj.Safety = spec.ApplyGlobalSafety(effectiveProj.Safety, r.opts.GlobalDenyHosts, r.opts.GlobalAllowedHosts)
+	if r.opts.RequireAllowedHosts && len(effectiveProj.Safety.AllowedHosts) == 0 && len(effectiveProj.Safety.EnforcedAllowedHosts) == 0 {
+		return nil, fmt.Errorf("safety block: allowed_hosts is required in server mode")
+	}
 	if err := validateCaseURLsSafety(&effectiveProj, cases); err != nil {
 		return nil, err
 	}
@@ -225,12 +247,31 @@ func (r *PlaywrightRunner) RunSpecSuite(ctx context.Context, project *spec.Proje
 	}
 
 	out := &RunResult{
-		DurationMs: resMsg.DurationMs,
-		Cases:      resMsg.Cases,
-		Failures:   []Failure{},
+		DurationMs:   resMsg.DurationMs,
+		Cases:        resMsg.Cases,
+		Failures:     []Failure{},
+		ExportedVars: resMsg.ExportedVars,
 	}
 
-	for _, cr := range resMsg.Cases {
+	for i := range out.Cases {
+		if i < len(cases) && cases[i] != nil {
+			out.Cases[i].AssertionCount = spec.CountCaseAssertions(cases[i])
+			if out.Cases[i].RequirementID == "" {
+				out.Cases[i].RequirementID = cases[i].RequirementID
+			}
+			if out.Cases[i].AcceptanceCriteria == "" {
+				out.Cases[i].AcceptanceCriteria = cases[i].AcceptanceCriteria
+			}
+			if out.Cases[i].AuthProfile == "" {
+				out.Cases[i].AuthProfile = cases[i].AuthProfile
+			}
+			if len(cases[i].DatasetVars) > 0 {
+				out.Cases[i].DatasetRow = cases[i].DatasetVars
+			}
+		}
+	}
+
+	for _, cr := range out.Cases {
 		out.Total++
 		out.Screenshots = append(out.Screenshots, cr.Screenshots...)
 		out.GuardViolations = append(out.GuardViolations, cr.GuardViolations...)
@@ -345,14 +386,18 @@ type workerAuthProfile struct {
 }
 
 type workerCase struct {
-	ID              string               `json:"id"`
-	Name            string               `json:"name"`
-	Module          string               `json:"module,omitempty"`
-	ExpectedResult  string               `json:"expected_result,omitempty"`
-	AuthProfile     string               `json:"auth_profile,omitempty"`
-	Guards          *spec.GuardOverrides `json:"guards,omitempty"`
-	EffectiveGuards EffectiveGuardConfig `json:"effective_guards"`
-	Steps           []spec.Step          `json:"steps"`
+	ID                 string               `json:"id"`
+	Name               string               `json:"name"`
+	Module             string               `json:"module,omitempty"`
+	RequirementID      string               `json:"requirement_id,omitempty"`
+	AcceptanceCriteria string               `json:"acceptance_criteria,omitempty"`
+	ExpectedResult     string               `json:"expected_result,omitempty"`
+	AuthProfile        string               `json:"auth_profile,omitempty"`
+	ExportVars         []string             `json:"export_vars,omitempty"`
+	InitialVars        map[string]string    `json:"initial_vars,omitempty"`
+	Guards             *spec.GuardOverrides `json:"guards,omitempty"`
+	EffectiveGuards    EffectiveGuardConfig `json:"effective_guards"`
+	Steps              []spec.Step          `json:"steps"`
 }
 
 type workerLogCheck struct {
@@ -362,9 +407,12 @@ type workerLogCheck struct {
 }
 
 type workerJob struct {
-	Mode            string                       `json:"mode"`
-	AuthProfileName string                       `json:"auth_profile_name,omitempty"`
-	PlaywrightCore  string                       `json:"playwright_core"`
+	Mode              string                       `json:"mode"`
+	AuthProfileName   string                       `json:"auth_profile_name,omitempty"`
+	ProjectDir        string                       `json:"-"`
+	SandboxFiles      bool                         `json:"sandbox_files,omitempty"`
+	SandboxProjectDir string                       `json:"sandbox_project_dir,omitempty"`
+	PlaywrightCore    string                       `json:"playwright_core"`
 	ChromePath      string                       `json:"chrome_path,omitempty"`
 	ChromeChannel   string                       `json:"chrome_channel,omitempty"`
 	Headless        bool                         `json:"headless"`
@@ -388,17 +436,19 @@ type workerJob struct {
 	StepInteractive bool                         `json:"step_interactive"`
 	KeepSession     bool                         `json:"keep_session"`
 	FailFast        bool                         `json:"fail_fast"`
+	InitialVars     map[string]string            `json:"initial_vars,omitempty"`
 	AuthProfiles    map[string]workerAuthProfile `json:"auth_profiles,omitempty"`
 	Cases           []workerCase                 `json:"cases,omitempty"`
 }
 
 type workerResultMsg struct {
-	Type         string       `json:"type"`
-	Cases        []CaseResult `json:"cases"`
-	DurationMs   int64        `json:"duration_ms"`
-	Status       string       `json:"status"`
-	StorageState string       `json:"storage_state"`
-	Error        string       `json:"error"`
+	Type         string            `json:"type"`
+	Cases        []CaseResult      `json:"cases"`
+	ExportedVars map[string]string `json:"exported_vars,omitempty"`
+	DurationMs   int64             `json:"duration_ms"`
+	Status       string            `json:"status"`
+	StorageState string            `json:"storage_state"`
+	Error        string            `json:"error"`
 }
 
 func (r *PlaywrightRunner) buildWorkerJob(proj *spec.ProjectConfig, cases []*spec.TestCaseSpec, mode, authProfileName string) (*workerJob, error) {
@@ -412,7 +462,11 @@ func (r *PlaywrightRunner) buildWorkerJob(proj *spec.ProjectConfig, cases []*spe
 	}
 
 	preferredChrome := r.opts.ChromePath
-	if preferredChrome == "" {
+	if r.opts.IgnoreProjectChromePath {
+		if strings.TrimSpace(proj.Browser.ExecutablePath) != "" {
+			slog.Warn("ignoring project browser.executable_path (locked by server policy)", "project", proj.Name)
+		}
+	} else if preferredChrome == "" {
 		preferredChrome = proj.Browser.ExecutablePath
 	}
 	chromePath, chromeChannel := DetectChromePath(preferredChrome)
@@ -461,16 +515,42 @@ func (r *PlaywrightRunner) buildWorkerJob(proj *spec.ProjectConfig, cases []*spe
 		absArtifacts = artifactsDir
 	}
 
-	logCfg := workerLogCheck{
-		Enabled:      proj.LogCheck.Enabled && !r.opts.DisableLogCheck,
-		Path:         spec.Interpolate(proj.LogCheck.PathTemplate, nil),
-		FailPatterns: proj.LogCheck.FailPatterns,
+	var logCfg workerLogCheck
+	if proj.LogCheck.Enabled && !r.opts.DisableLogCheck {
+		logPath := spec.Interpolate(proj.LogCheck.PathTemplate, nil)
+		if r.opts.SandboxFiles {
+			validatedPath, err := validateLogCheckPath(logPath, proj.Dir, r.opts.LogCheckAllowedDirs)
+			if err != nil {
+				return nil, err
+			}
+			logPath = validatedPath
+		}
+		logCfg = workerLogCheck{
+			Enabled:      true,
+			Path:         logPath,
+			FailPatterns: proj.LogCheck.FailPatterns,
+		}
+	}
+
+	sandboxProjDir := ""
+	if r.opts.SandboxFiles && strings.TrimSpace(proj.Dir) != "" {
+		if absProj, err := filepath.Abs(proj.Dir); err == nil {
+			sandboxProjDir = absProj
+		}
 	}
 
 	authProfs := make(map[string]workerAuthProfile, len(proj.AuthProfiles))
 	for name, p := range proj.AuthProfiles {
+		statePath := p.StorageState
+		if r.opts.SandboxFiles && strings.TrimSpace(statePath) != "" {
+			validatedState, err := validateAuthStatePath(statePath, proj.Dir)
+			if err != nil {
+				return nil, fmt.Errorf("auth_profile %q storage_state: %w", name, err)
+			}
+			statePath = validatedState
+		}
 		authProfs[name] = workerAuthProfile{
-			StorageState:  p.StorageState,
+			StorageState:  statePath,
 			CheckURL:      p.CheckURL,
 			CheckSelector: p.CheckSelector,
 			Steps:         p.Steps,
@@ -480,21 +560,28 @@ func (r *PlaywrightRunner) buildWorkerJob(proj *spec.ProjectConfig, cases []*spe
 	wCases := make([]workerCase, 0, len(cases))
 	for _, tc := range cases {
 		wCases = append(wCases, workerCase{
-			ID:              tc.ID,
-			Name:            tc.Name,
-			Module:          tc.Module,
-			ExpectedResult:  tc.ExpectedResult,
-			AuthProfile:     tc.AuthProfile,
-			Guards:          tc.Guards,
-			EffectiveGuards: BuildEffectiveGuardConfig(proj.Guards, tc.Guards),
-			Steps:           tc.Steps,
+			ID:                 tc.ID,
+			Name:               tc.Name,
+			Module:             tc.Module,
+			RequirementID:      tc.RequirementID,
+			AcceptanceCriteria: tc.AcceptanceCriteria,
+			ExpectedResult:     tc.ExpectedResult,
+			AuthProfile:        tc.AuthProfile,
+			ExportVars:         tc.ExportVars,
+			InitialVars:        tc.DatasetVars,
+			Guards:             tc.Guards,
+			EffectiveGuards:    BuildEffectiveGuardConfig(proj.Guards, tc.Guards),
+			Steps:              tc.Steps,
 		})
 	}
 
 	return &workerJob{
-		Mode:            mode,
-		AuthProfileName: authProfileName,
-		PlaywrightCore:  pwCore,
+		Mode:              mode,
+		AuthProfileName:   authProfileName,
+		ProjectDir:        proj.Dir,
+		SandboxFiles:      r.opts.SandboxFiles,
+		SandboxProjectDir: sandboxProjDir,
+		PlaywrightCore:    pwCore,
 		ChromePath:      chromePath,
 		ChromeChannel:   chromeChannel,
 		Headless:        headless,
@@ -518,6 +605,7 @@ func (r *PlaywrightRunner) buildWorkerJob(proj *spec.ProjectConfig, cases []*spe
 		StepInteractive: r.opts.StepInteractive,
 		KeepSession:     r.opts.KeepSession,
 		FailFast:        r.opts.FailFast,
+		InitialVars:     r.opts.InitialVars,
 		AuthProfiles:    authProfs,
 		Cases:           wCases,
 	}, nil
@@ -546,6 +634,18 @@ func (r *PlaywrightRunner) runWorker(ctx context.Context, job *workerJob) (*work
 	}
 
 	cmd := exec.CommandContext(ctx, nodePath, workerJSPath, jobPath)
+	baseEnv := scrubServerEnv(os.Environ())
+	var projEnv map[string]string
+	if r.opts.IsolatedEnv {
+		projEnv = spec.LoadProjectEnvOnly(job.ProjectDir)
+	} else {
+		projEnv = spec.LoadProjectEnv(job.ProjectDir)
+	}
+	if len(projEnv) > 0 {
+		cmd.Env = mergeEnvNoOverride(baseEnv, projEnv)
+	} else {
+		cmd.Env = baseEnv
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("stdout pipe: %w", err)
@@ -704,4 +804,23 @@ func (r *PlaywrightRunner) emitExecCaseEvent(evt StepEvent) {
 		msg = fmt.Sprintf("Case %d/%d FAILED: %s — %s", evt.CaseIndex, evt.TotalCases, evt.CaseName, evt.Message)
 	}
 	r.exec.EmitEvent(r.runID, "case_completed", "running", msg, meta)
+}
+
+func mergeEnvNoOverride(base []string, extra map[string]string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	existing := make(map[string]bool, len(base))
+	for _, entry := range base {
+		if eq := strings.IndexByte(entry, '='); eq > 0 {
+			existing[entry[:eq]] = true
+		}
+	}
+	out := append([]string(nil), base...)
+	for k, v := range extra {
+		if !existing[k] {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
 }
