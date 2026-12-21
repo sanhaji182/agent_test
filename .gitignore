@@ -9,6 +9,7 @@ bin/
 .env
 .env.local
 .env.*.local
+.env.lite
 .e2e-enable
 .e2e-probe-out.txt
 
@@ -83,3 +84,5 @@ reports/
 specs/**/.auth/
 *.webm
 *.zip
+*.local.yaml
+*.local.yml

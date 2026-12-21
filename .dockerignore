@@ -16,3 +16,9 @@ scripts/
 .gitignore
 Dockerfile
 docker-compose*.yml
+**/.env
+**/.env.*
+**/.auth/
+**/*.local.yaml
+**/*.local.yml
+specs/elang/cases/test*.yaml

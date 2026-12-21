@@ -1,50 +1,62 @@
-# Slim Single-Container Deployment (GoTest Agent Lite)
-# Zero Postgres, Zero Redis, Zero Next.js, Zero LangGraph Sidecar.
-FROM golang:1.26-bookworm AS builder
+# Slim Single-Container Hardened Deployment (GoTest Agent Lite)
+# Alpine-based (~350-450 MB): Zero Redis, Zero Next.js, Zero LangGraph Sidecar.
+FROM golang:1.26-alpine AS builder
 
+RUN apk add --no-cache gcc musl-dev
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -o /out/gotest-agent ./cmd/gotest-agent
+RUN CGO_ENABLED=1 GOOS=linux go build -ldflags="-s -w" -o /out/gotest-agent ./cmd/gotest-agent
 
-FROM node:22-bookworm-slim
+FROM node:22-alpine
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apk add --no-cache \
     chromium \
+    nss \
+    freetype \
+    harfbuzz \
     ca-certificates \
-    fonts-liberation \
-    libasound2 \
-    libatk-bridge2.0-0 \
-    libatk1.0-0 \
-    libcups2 \
-    libdbus-1-3 \
-    libdrm2 \
-    libgbm1 \
-    libgtk-3-0 \
-    libnspr4 \
-    libnss3 \
-    libxcomposite1 \
-    libxdamage1 \
-    libxfixes3 \
-    libxkbcommon0 \
-    libxrandr2 \
-    && rm -rf /var/lib/apt/lists/*
+    ttf-freefont \
+    && (test -x /usr/bin/chromium || ln -s /usr/bin/chromium-browser /usr/bin/chromium) \
+    && addgroup -g 10001 -S gotest \
+    && adduser -u 10001 -S -G gotest -h /app -s /sbin/nologin gotest
 
 WORKDIR /app
-RUN npm init -y >/dev/null 2>&1 && npm install --no-save playwright-core@1.57.0
+RUN npm init -y >/dev/null 2>&1 \
+    && npm install --no-save playwright-core@1.57.0 \
+    && npm cache clean --force \
+    && mkdir -p /app/specs /data/runs /data/projects
 
 COPY --from=builder /out/gotest-agent /usr/local/bin/gotest-agent
-COPY specs /app/specs
+COPY --chown=10001:10001 specs/demo /app/specs/demo
+RUN chown -R 10001:10001 /app /data
 
-ENV GOTEST_MODE=lite \
+ENV APP_ENV=production \
+    APP_HOST=0.0.0.0 \
+    APP_PORT=8080 \
+    GOTEST_MODE=lite \
     GOTEST_CHROME_PATH=/usr/bin/chromium \
     GOTEST_PLAYWRIGHT_CORE=/app/node_modules/playwright-core \
+    GOTEST_CHROME_NO_SANDBOX=true \
+    GOTEST_DISABLE_RECORDER=true \
+    GOTEST_FORCE_HEADLESS=true \
+    GOTEST_DISABLE_LOG_CHECK=true \
+    GOTEST_READONLY=true \
+    GOTEST_DENY_HOSTS=localhost,127.0.0.1,::1,127.0.0.0/8,fc00::/7,169.254.0.0/16,fe80::/10,169.254.169.254,metadata.google.internal,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 \
     SPECS_DIR=/app/specs \
+    GOTEST_PROJECTS_DIR=/data/projects \
     ARTIFACTS_PATH=/data/runs \
-    APP_PORT=8080
+    MAX_CONCURRENT_RUNS=1 \
+    GOTEST_MAX_QUEUED_RUNS=10 \
+    GOTEST_MAX_RUNS_PER_PROJECT=50 \
+    RUN_TIMEOUT_SECONDS=600
 
+USER 10001:10001
 VOLUME ["/data"]
 EXPOSE 8080
 
-CMD ["gotest-agent", "serve", "--lite", "--port", "8080", "--specs-dir", "/app/specs", "--artifacts", "/data/runs"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+CMD ["gotest-agent", "serve", "--lite", "--host", "0.0.0.0", "--port", "8080", "--specs-dir", "/app/specs", "--artifacts", "/data/runs"]

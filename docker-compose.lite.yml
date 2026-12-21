@@ -1,0 +1,90 @@
+# Lightweight Production Deployment (GoTest Agent / Studio Lite — Multi-User + PostgreSQL)
+# Runs only 2 services (~500 MB image + Postgres 16) without Next.js, Redis, Steel Browser, or LangGraph.
+#
+# Quick start:
+#   cp .env.lite.example .env.lite
+#   # Fill JWT_SECRET, POSTGRES_PASSWORD, GOTEST_ADMIN_PASSWORD_HASH (via `gotest-agent hash-password`),
+#   # and set GOTEST_MULTI_USER=true, GOTEST_READONLY=false in .env.lite.
+#   docker compose -f docker-compose.lite.yml --env-file .env.lite up -d --build
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-gotest_agent}
+      POSTGRES_USER: ${POSTGRES_USER:-gotest}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    expose:
+      - "5432"
+    volumes:
+      - gotest_pgdata:/var/lib/postgresql/data
+    networks:
+      - gotest_net
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gotest} -d ${POSTGRES_DB:-gotest_agent}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  gotest-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.lite
+    image: gotest-agent-lite:latest
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    env_file:
+      - ${ENV_FILE:-.env.lite}
+    environment:
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8080"
+      GOTEST_MODE: "lite"
+      GOTEST_MULTI_USER: ${GOTEST_MULTI_USER:-true}
+      DATABASE_URL: postgres://${POSTGRES_USER:-gotest}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-gotest_agent}?sslmode=disable
+      GOTEST_PROJECTS_DIR: /data/projects
+      ARTIFACTS_PATH: /data/runs
+      GOTEST_READONLY: ${GOTEST_READONLY:-false}
+      GOTEST_DISABLE_RECORDER: ${GOTEST_DISABLE_RECORDER:-true}
+      GOTEST_FORCE_HEADLESS: ${GOTEST_FORCE_HEADLESS:-true}
+      GOTEST_DISABLE_LOG_CHECK: ${GOTEST_DISABLE_LOG_CHECK:-true}
+      MAX_CONCURRENT_RUNS: ${MAX_CONCURRENT_RUNS:-2}
+      GOTEST_MAX_QUEUED_RUNS: ${GOTEST_MAX_QUEUED_RUNS:-10}
+      GOTEST_MAX_RUNS_PER_PROJECT: ${GOTEST_MAX_RUNS_PER_PROJECT:-25}
+      GOTEST_MAX_ARTIFACTS_MB: ${GOTEST_MAX_ARTIFACTS_MB:-1024}
+      GOTEST_RUN_RETENTION_DAYS: ${GOTEST_RUN_RETENTION_DAYS:-7}
+      GOTEST_ALLOW_VIDEO: ${GOTEST_ALLOW_VIDEO:-false}
+      RUN_TIMEOUT_SECONDS: ${RUN_TIMEOUT_SECONDS:-600}
+    shm_size: "1gb"
+    mem_limit: 1536m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - gotest_data:/data
+    networks:
+      - gotest_net
+
+volumes:
+  gotest_pgdata:
+  gotest_data:
+
+networks:
+  gotest_net:
+    driver: bridge
