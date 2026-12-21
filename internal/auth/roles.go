@@ -13,6 +13,9 @@ const (
 	// RoleAdmin has full access to all resources.
 	RoleAdmin Role = "admin"
 
+	// RoleMember is a standard multi-user workspace member (owns/joins lite projects).
+	RoleMember Role = "member"
+
 	// RoleReviewer can review and approve/reject test plans, change proposals, and fix suggestions.
 	RoleReviewer Role = "reviewer"
 
@@ -27,6 +30,7 @@ const (
 // ValidRoles lists all known roles.
 var ValidRoles = map[Role]bool{
 	RoleAdmin:     true,
+	RoleMember:    true,
 	RoleReviewer:  true,
 	RoleViewer:    true,
 	RoleAPIClient: true,
@@ -36,6 +40,7 @@ var ValidRoles = map[Role]bool{
 var RolePriority = map[Role]int{
 	RoleAdmin:     4,
 	RoleReviewer:  3,
+	RoleMember:    2,
 	RoleViewer:    2,
 	RoleAPIClient: 1,
 }
@@ -104,6 +109,7 @@ func RequireAnyRole(roles ...Role) func(http.Handler) http.Handler {
 					list[i] = string(role)
 				}
 				writeRoleError(w, http.StatusForbidden, "requires one of: "+strings.Join(list, ", "))
+				return
 			}
 			next.ServeHTTP(w, r)
 		})

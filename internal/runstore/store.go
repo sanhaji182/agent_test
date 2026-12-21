@@ -4,6 +4,7 @@ package runstore
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,12 +17,17 @@ import (
 
 // RunRecord stores a complete Lite test run and its metadata.
 type RunRecord struct {
-	ID            string           `json:"id"`
-	ProjectName   string           `json:"project_name"`
-	ProjectDir    string           `json:"project_dir,omitempty"`
-	BaseURL       string           `json:"base_url,omitempty"`
+	ID                string           `json:"id"`
+	ProjectID         string           `json:"project_id,omitempty"`
+	ProjectName       string           `json:"project_name"`
+	ProjectDir        string           `json:"project_dir,omitempty"`
+	TriggeredByUserID string           `json:"triggered_by_user_id,omitempty"`
+	TriggeredByEmail  string           `json:"triggered_by_email,omitempty"`
+	BaseURL           string           `json:"base_url,omitempty"`
 	SuiteID       string           `json:"suite_id,omitempty"`
 	SuiteName     string           `json:"suite_name,omitempty"`
+	AppVersion    string           `json:"app_version,omitempty"`
+	Tester        string           `json:"tester,omitempty"`
 	Module        string           `json:"module,omitempty"`
 	Tag           string           `json:"tag,omitempty"`
 	CaseIDs       []string         `json:"case_ids,omitempty"`
@@ -38,9 +44,32 @@ type RunRecord struct {
 	FinishedAt    *time.Time       `json:"finished_at,omitempty"`
 }
 
+// ToTestRun converts a persisted RunRecord into an agent.TestRun for reporting, JUnit, and comparison.
+func (r *RunRecord) ToTestRun() *agent.TestRun {
+	if r == nil {
+		return nil
+	}
+	tr := &agent.TestRun{
+		ID:          r.ID,
+		ProjectPath: r.BaseURL,
+		Mode:        r.Mode,
+		State:       r.State,
+		RunResult:   r.Result,
+		Error:       r.Error,
+		CreatedAt:   r.CreatedAt,
+		UpdatedAt:   r.CreatedAt,
+		FinishedAt:  r.FinishedAt,
+	}
+	if r.Result != nil {
+		tr.Screenshots = r.Result.Screenshots
+	}
+	return tr
+}
+
 // Store manages persisted run records under BaseDir (e.g. ./data/runs).
 type Store struct {
 	mu      sync.RWMutex
+	pruneMu sync.Mutex // Acquired outside mu to serialize pruning without deadlocking on Delete.
 	baseDir string
 }
 
@@ -80,7 +109,7 @@ func (s *Store) recoverOrphanedRuns() {
 		if err := json.Unmarshal(data, &rec); err != nil {
 			continue
 		}
-		if rec.State != agent.StateRunning && rec.State != agent.StateIdle {
+		if rec.State != agent.StateRunning && rec.State != agent.StateIdle && rec.State != agent.StateQueued {
 			continue
 		}
 		rec.State = agent.StateFailed
@@ -205,6 +234,256 @@ func (s *Store) Get(runID string) (*RunRecord, error) {
 
 // List returns run records sorted newest-first, optionally filtered by projectName.
 func (s *Store) List(projectName string, limit int) ([]*RunRecord, error) {
+	all, err := s.loadAllLocked()
+	if err != nil {
+		return nil, err
+	}
+	var out []*RunRecord
+	for _, rec := range all {
+		if projectName != "" && !strings.EqualFold(rec.ProjectName, projectName) {
+			continue
+		}
+		out = append(out, rec)
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	if out == nil {
+		out = []*RunRecord{}
+	}
+	return out, nil
+}
+
+// ListByProjectIDs returns run records scoped to allowedProjectIDs (and optional filterProjectID).
+func (s *Store) ListByProjectIDs(allowedProjectIDs map[string]bool, filterProjectID string, limit int) ([]*RunRecord, error) {
+	all, err := s.loadAllLocked()
+	if err != nil {
+		return nil, err
+	}
+	filterProjectID = strings.TrimSpace(filterProjectID)
+	var out []*RunRecord
+	for _, rec := range all {
+		if rec.ProjectID == "" || !allowedProjectIDs[rec.ProjectID] {
+			continue
+		}
+		if filterProjectID != "" && rec.ProjectID != filterProjectID {
+			continue
+		}
+		out = append(out, rec)
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	if out == nil {
+		out = []*RunRecord{}
+	}
+	return out, nil
+}
+
+// PruneProject deletes oldest completed runs beyond keepCompleted for the given project.
+func (s *Store) PruneProject(projectID, projectName string, keepCompleted int) (int, error) {
+	if keepCompleted <= 0 {
+		return 0, nil
+	}
+	s.pruneMu.Lock()
+	defer s.pruneMu.Unlock()
+
+	all, err := s.loadAllLocked()
+	if err != nil {
+		return 0, err
+	}
+	var matching []*RunRecord
+	for _, rec := range all {
+		if projectID != "" {
+			if rec.ProjectID != projectID {
+				continue
+			}
+		} else if projectName != "" && !strings.EqualFold(rec.ProjectName, projectName) {
+			continue
+		}
+		if isActiveRunState(rec.State) {
+			continue
+		}
+		matching = append(matching, rec)
+	}
+	if len(matching) <= keepCompleted {
+		return 0, nil
+	}
+	removed := 0
+	for _, rec := range matching[keepCompleted:] {
+		if err := s.Delete(rec.ID); err == nil {
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+// DiskUsageBytes returns the total size in bytes of regular files under the run store directory.
+func (s *Store) DiskUsageBytes() int64 {
+	return dirSizeBytes(s.baseDir)
+}
+
+// PruneOlderThan deletes completed runs older than maxAge as well as stale orphan directories lacking run.json.
+func (s *Store) PruneOlderThan(maxAge time.Duration) (int, error) {
+	if maxAge <= 0 {
+		return 0, nil
+	}
+	s.pruneMu.Lock()
+	defer s.pruneMu.Unlock()
+
+	now := time.Now()
+	cutoff := now.Add(-maxAge)
+	orphanMaxAge := maxAge
+	if orphanMaxAge < time.Hour {
+		orphanMaxAge = time.Hour
+	}
+	orphanCutoff := now.Add(-orphanMaxAge)
+
+	all, err := s.loadAllLocked()
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, rec := range all {
+		if isActiveRunState(rec.State) {
+			continue
+		}
+		ref := rec.CreatedAt
+		if rec.FinishedAt != nil && !rec.FinishedAt.IsZero() {
+			ref = *rec.FinishedAt
+		}
+		if !ref.IsZero() && ref.Before(cutoff) {
+			if err := s.Delete(rec.ID); err == nil {
+				removed++
+			}
+		}
+	}
+
+	entries, err := os.ReadDir(s.baseDir)
+	if err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || !isSafeID(e.Name()) {
+				continue
+			}
+			rd := filepath.Join(s.baseDir, e.Name())
+			if _, statErr := os.Stat(filepath.Join(rd, "run.json")); !os.IsNotExist(statErr) {
+				continue
+			}
+			info, infoErr := e.Info()
+			if infoErr != nil {
+				continue
+			}
+			if info.ModTime().Before(orphanCutoff) {
+				s.mu.Lock()
+				rmErr := os.RemoveAll(rd)
+				s.mu.Unlock()
+				if rmErr == nil {
+					removed++
+				}
+			}
+		}
+	}
+	return removed, nil
+}
+
+// PruneToMaxBytes deletes oldest completed runs across all projects until total disk usage is at or below maxBytes.
+func (s *Store) PruneToMaxBytes(maxBytes int64) (int, error) {
+	if maxBytes <= 0 {
+		return 0, nil
+	}
+	s.pruneMu.Lock()
+	defer s.pruneMu.Unlock()
+
+	all, err := s.loadAllLocked()
+	if err != nil {
+		return 0, err
+	}
+	totalBytes := dirSizeBytes(s.baseDir)
+	if totalBytes <= maxBytes {
+		return 0, nil
+	}
+	sizes := make(map[string]int64, len(all))
+	for _, rec := range all {
+		sizes[rec.ID] = dirSizeBytes(filepath.Join(s.baseDir, rec.ID))
+	}
+
+	removed := 0
+	// all is sorted newest-first; iterate backwards to evict oldest completed runs first.
+	for i := len(all) - 1; i >= 0 && totalBytes > maxBytes; i-- {
+		rec := all[i]
+		if isActiveRunState(rec.State) {
+			continue
+		}
+		if err := s.Delete(rec.ID); err == nil {
+			totalBytes -= sizes[rec.ID]
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+// EnforceRetention runs age-based TTL pruning followed by global byte quota pruning.
+func (s *Store) EnforceRetention(maxAge time.Duration, maxBytes int64) (expiredRemoved int, quotaRemoved int, err error) {
+	if maxAge > 0 {
+		expiredRemoved, err = s.PruneOlderThan(maxAge)
+		if err != nil {
+			return expiredRemoved, 0, err
+		}
+	}
+	if maxBytes > 0 {
+		quotaRemoved, err = s.PruneToMaxBytes(maxBytes)
+		if err != nil {
+			return expiredRemoved, quotaRemoved, err
+		}
+	}
+	return expiredRemoved, quotaRemoved, nil
+}
+
+func isActiveRunState(st agent.State) bool {
+	return st == agent.StateRunning || st == agent.StateQueued || st == agent.StateIdle
+}
+
+func dirSizeBytes(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		info, iErr := d.Info()
+		if iErr != nil {
+			return nil
+		}
+		total += info.Size()
+		return nil
+	})
+	return total
+}
+
+// DeleteByProjectID removes all persisted runs belonging to projectID.
+func (s *Store) DeleteByProjectID(projectID string) (int, error) {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return 0, nil
+	}
+	all, err := s.loadAllLocked()
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, rec := range all {
+		if rec.ProjectID == projectID {
+			if err := s.Delete(rec.ID); err == nil {
+				removed++
+			}
+		}
+	}
+	return removed, nil
+}
+
+func (s *Store) loadAllLocked() ([]*RunRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -225,20 +504,11 @@ func (s *Store) List(projectName string, limit int) ([]*RunRecord, error) {
 		if err := json.Unmarshal(data, &rec); err != nil {
 			continue
 		}
-		if projectName != "" && !strings.EqualFold(rec.ProjectName, projectName) {
-			continue
-		}
 		out = append(out, &rec)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
-	if out == nil {
-		out = []*RunRecord{}
-	}
 	return out, nil
 }
 
@@ -289,6 +559,17 @@ func (s *Store) ResolveArtifactPath(runID, filename string) (string, error) {
 	}
 	if _, err := os.Stat(absTarget); err != nil {
 		return "", err
+	}
+	realArt, err := filepath.EvalSymlinks(absArt)
+	if err != nil {
+		return "", err
+	}
+	realTarget, err := filepath.EvalSymlinks(absTarget)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(realTarget, realArt+string(filepath.Separator)) {
+		return "", fmt.Errorf("symlink traversal blocked")
 	}
 	return absTarget, nil
 }

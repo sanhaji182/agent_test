@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-go-golems/gotest-agent/internal/agent"
+	"github.com/go-go-golems/gotest-agent/internal/config"
 	"github.com/go-go-golems/gotest-agent/internal/execution"
 	"github.com/go-go-golems/gotest-agent/internal/runstore"
 	"github.com/go-go-golems/gotest-agent/internal/spec"
@@ -22,6 +22,13 @@ import (
 func (s *Server) initLiteSupport() {
 	artDir := "./data/runs"
 	specsDir := "./specs"
+	opts := webui.Options{
+		JWTAuth:        s.jwtAuth,
+		UserStore:      s.userStore,
+		KeyStore:       s.keyStore,
+		LockChromePath: true,
+		SandboxFiles:   true,
+	}
 	if s.cfg != nil {
 		if s.cfg.ArtifactsDir != "" {
 			artDir = s.cfg.ArtifactsDir
@@ -29,12 +36,40 @@ func (s *Server) initLiteSupport() {
 		if s.cfg.SpecsDir != "" {
 			specsDir = s.cfg.SpecsDir
 		}
+		opts.APIKey = s.cfg.APIKey
+		opts.MultiUser = s.cfg.MultiUser
+		opts.Workspace = s.wsStore
+		opts.ProjectsDir = s.cfg.ProjectsDir
+		opts.MaxRunsPerProject = s.cfg.MaxRunsPerProject
+		opts.MaxArtifactsMB = s.cfg.MaxArtifactsMB
+		opts.RunRetentionDays = s.cfg.RunRetentionDays
+		opts.DisableVideo = s.cfg.DisableVideo
+		opts.MaxQueuedRuns = s.cfg.MaxQueuedRuns
+		opts.AdminEmail = s.cfg.AdminEmail
+		opts.AdminPassword = s.cfg.AdminPassword
+		opts.AdminPasswordHash = s.cfg.AdminPasswordHash
+		opts.ChromePath = s.cfg.ChromePath
+		opts.DisableRecorder = s.cfg.DisableRecorder
+		opts.ForceHeadless = s.cfg.ForceHeadless
+		opts.ReadOnly = s.cfg.ReadOnly
+		opts.DisableLogCheck = s.cfg.DisableLogCheck
+		opts.GlobalDenyHosts = config.SplitCSV(s.cfg.GlobalDenyHosts)
+		opts.GlobalAllowedHosts = config.SplitCSV(s.cfg.GlobalAllowedHosts)
+		opts.LogCheckAllowedDirs = config.SplitCSV(s.cfg.LogCheckDirs)
+		opts.MaxConcurrentRuns = s.cfg.MaxConcurrentRuns
+		if s.cfg.RunTimeoutSeconds > 0 {
+			opts.RunTimeout = time.Duration(s.cfg.RunTimeoutSeconds) * time.Second
+		}
 	}
 	rs, err := runstore.New(artDir)
 	if err == nil {
 		s.liteRunStore = rs
 	}
-	h, err := webui.NewHandler(specsDir, s.liteRunStore, s.events)
+	evStore := s.liteEvents
+	if evStore == nil {
+		evStore = s.events
+	}
+	h, err := webui.NewHandlerWithOptions(specsDir, s.liteRunStore, evStore, opts)
 	if err == nil {
 		s.webuiHandler = h
 	}
@@ -82,12 +117,22 @@ func (s *Server) handleRunDeterministicSpec(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	specsDir := "./specs"
+	if s.cfg != nil && strings.TrimSpace(s.cfg.SpecsDir) != "" {
+		specsDir = s.cfg.SpecsDir
+	}
+
 	var proj *spec.ProjectConfig
 	var cases []*spec.TestCaseSpec
 	var err error
+	requireAllowedHosts := false
 
 	switch {
 	case strings.TrimSpace(req.YAML) != "":
+		if s.cfg != nil && s.cfg.ReadOnly {
+			writeJSONError(w, http.StatusForbidden, "inline yaml execution disabled in read-only mode (GOTEST_READONLY=true)")
+			return
+		}
 		var tc spec.TestCaseSpec
 		if err := yaml.Unmarshal([]byte(req.YAML), &tc); err != nil {
 			http.Error(w, "invalid yaml: "+err.Error(), http.StatusBadRequest)
@@ -102,8 +147,20 @@ func (s *Server) handleRunDeterministicSpec(w http.ResponseWriter, r *http.Reque
 		}
 		proj = spec.DefaultProjectConfig("inline", req.BaseURL)
 		cases = []*spec.TestCaseSpec{&tc}
+		if s.cfg != nil && (s.cfg.HasAuthCredentials() || s.cfg.AuthRequired || (strings.TrimSpace(s.cfg.AppEnv) != "" && !strings.EqualFold(s.cfg.AppEnv, "development"))) {
+			requireAllowedHosts = true
+		}
 	case req.SpecPath != "":
-		cases, proj, err = spec.LoadCaseFile(req.SpecPath)
+		safeSpec, pathErr := spec.SafePathWithin(specsDir, req.SpecPath, spec.SafePathOptions{
+			DenyDotfiles:  true,
+			DenyLocalYAML: true,
+			AllowedExts:   []string{".yaml", ".yml"},
+		})
+		if pathErr != nil {
+			http.Error(w, pathErr.Error(), http.StatusBadRequest)
+			return
+		}
+		cases, proj, err = spec.LoadCaseFile(safeSpec)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -112,9 +169,12 @@ func (s *Server) handleRunDeterministicSpec(w http.ResponseWriter, r *http.Reque
 			cases = spec.FilterCases(cases, req.CaseID, "", "", "")
 		}
 	case req.Project != "":
-		projDir := req.Project
-		if _, stErr := os.Stat(projDir); stErr != nil && s.cfg != nil && s.cfg.SpecsDir != "" {
-			projDir = filepath.Join(s.cfg.SpecsDir, req.Project)
+		projDir, pathErr := spec.SafePathWithin(specsDir, req.Project, spec.SafePathOptions{
+			DenyDotfiles: true,
+		})
+		if pathErr != nil {
+			http.Error(w, pathErr.Error(), http.StatusBadRequest)
+			return
 		}
 		proj, err = spec.LoadProject(projDir)
 		if err != nil {
@@ -140,6 +200,16 @@ func (s *Server) handleRunDeterministicSpec(w http.ResponseWriter, r *http.Reque
 		proj.BaseURL = req.BaseURL
 	}
 
+	useSem := cap(s.runSem) > 0
+	if useSem {
+		select {
+		case s.runSem <- struct{}{}:
+		default:
+			writeJSONError(w, http.StatusTooManyRequests, "server busy: max concurrent test runs reached")
+			return
+		}
+	}
+
 	run := &agent.TestRun{
 		ID:          uuid.New().String(),
 		ProjectPath: proj.BaseURL,
@@ -149,72 +219,80 @@ func (s *Server) handleRunDeterministicSpec(w http.ResponseWriter, r *http.Reque
 		UpdatedAt:   time.Now(),
 	}
 	if err := s.store.CreateRun(r.Context(), run); err != nil {
+		if useSem {
+			<-s.runSem
+		}
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
 	artBase := "./data/runs"
 	chromePath := ""
+	runTimeout := 10 * time.Minute
+	var globalDeny, globalAllow, logDirs []string
+	var disableLogCheck, forceHeadless, disableVideo bool
 	if s.cfg != nil {
 		if s.cfg.ArtifactsDir != "" {
 			artBase = s.cfg.ArtifactsDir
 		}
 		chromePath = s.cfg.ChromePath
+		if s.cfg.RunTimeoutSeconds > 0 {
+			runTimeout = time.Duration(s.cfg.RunTimeoutSeconds) * time.Second
+		}
+		globalDeny = config.SplitCSV(s.cfg.GlobalDenyHosts)
+		globalAllow = config.SplitCSV(s.cfg.GlobalAllowedHosts)
+		logDirs = config.SplitCSV(s.cfg.LogCheckDirs)
+		disableLogCheck = s.cfg.DisableLogCheck
+		forceHeadless = s.cfg.ForceHeadless
+		disableVideo = s.cfg.DisableVideo
 	}
+	if s.wsStore != nil {
+		if list, err := s.wsStore.ListBlockedHosts(r.Context()); err == nil {
+			for _, item := range list {
+				if p := strings.TrimSpace(item.Pattern); p != "" {
+					globalDeny = append(globalDeny, p)
+				}
+			}
+		}
+	}
+	isolatedEnv := s.cfg != nil && s.cfg.MultiUser
 
 	go func() {
-		ctx := context.Background()
+		if useSem {
+			defer func() { <-s.runSem }()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
+		defer cancel()
+
 		execCtx := execution.NewContext(s.events, s.recordings, s.visuals)
 		artDir := filepath.Join(artBase, run.ID, "artifacts")
-		combined := &agent.RunResult{Failures: []agent.Failure{}}
+		allCases, _ := spec.DiscoverCases(proj.Dir)
+		uatMode := req.UATMode && !forceHeadless
+		headless := (!req.Headed && !uatMode) || forceHeadless
 
-		var uiCases, apiCases []*spec.TestCaseSpec
-		for _, c := range cases {
-			if strings.EqualFold(c.Type, "api") {
-				apiCases = append(apiCases, c)
-			} else {
-				uiCases = append(uiCases, c)
-			}
-		}
-
-		var runErr error
-		if len(uiCases) > 0 {
-			pw := agent.NewNativePlaywrightRunner(agent.PlaywrightOptions{
-				Headless:     !req.Headed && !req.UATMode,
-				UATMode:      req.UATMode,
-				RecordVideo:  req.Video,
-				ChromePath:   chromePath,
-				ArtifactsDir: artDir,
-				StrictMode:   true,
-			})
-			pw.SetExecContext(execCtx, run.ID)
-			res, err := pw.RunSpecSuite(ctx, proj, uiCases)
-			if err != nil {
-				runErr = err
-			} else {
-				combined.Passed += res.Passed
-				combined.Failed += res.Failed
-				combined.Total += res.Total
-				combined.Failures = append(combined.Failures, res.Failures...)
-				combined.Cases = append(combined.Cases, res.Cases...)
-				combined.GuardViolations = append(combined.GuardViolations, res.GuardViolations...)
-				combined.Screenshots = append(combined.Screenshots, res.Screenshots...)
-			}
-		}
-		if len(apiCases) > 0 && runErr == nil {
-			ar := agent.NewNativeAPIRunner(agent.APIOptions{})
-			res, err := ar.RunSpecSuite(ctx, proj, apiCases)
-			if err != nil {
-				runErr = err
-			} else {
-				combined.Passed += res.Passed
-				combined.Failed += res.Failed
-				combined.Total += res.Total
-				combined.Failures = append(combined.Failures, res.Failures...)
-				combined.Cases = append(combined.Cases, res.Cases...)
-				combined.APILogs = append(combined.APILogs, res.APILogs...)
-				combined.GuardViolations = append(combined.GuardViolations, res.GuardViolations...)
-			}
+		combined, runErr := agent.ExecuteUnifiedSuite(ctx, proj, cases, agent.UnifiedSuiteOptions{
+			AllCases: allCases,
+			ExecCtx:  execCtx,
+			RunID:    run.ID,
+			Playwright: agent.PlaywrightOptions{
+				Headless:                headless,
+				UATMode:                 uatMode,
+				RecordVideo:             req.Video && !disableVideo,
+				ChromePath:              chromePath,
+				IgnoreProjectChromePath: true,
+				SandboxFiles:            true,
+				IsolatedEnv:             isolatedEnv,
+				GlobalDenyHosts:         globalDeny,
+				GlobalAllowedHosts:      globalAllow,
+				RequireAllowedHosts:     requireAllowedHosts,
+				DisableLogCheck:         disableLogCheck,
+				LogCheckAllowedDirs:     logDirs,
+				ArtifactsDir:            artDir,
+				StrictMode:              true,
+			},
+		})
+		if combined == nil {
+			combined = &agent.RunResult{Failures: []agent.Failure{}}
 		}
 
 		now := time.Now()
@@ -235,7 +313,7 @@ func (s *Server) handleRunDeterministicSpec(w http.ResponseWriter, r *http.Reque
 			run.State = agent.StateDone
 			s.events.Emit(run.ID, "run_completed", "done", "Deterministic run completed", nil)
 		}
-		_ = s.store.UpdateRun(ctx, run)
+		_ = s.store.UpdateRun(context.Background(), run)
 	}()
 
 	w.Header().Set("Content-Type", "application/json")

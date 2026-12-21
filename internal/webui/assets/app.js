@@ -26,6 +26,8 @@
     video: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>`,
     alert: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>`,
     flow: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect width="6" height="6" x="9" y="2" rx="1.5"/><rect width="6" height="6" x="3" y="16" rx="1.5"/><rect width="6" height="6" x="15" y="16" rx="1.5"/><path d="M12 8v4"/><path d="M6 16v-2a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v2"/></svg>`,
+    lock: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
+    logOut: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>`,
   };
 
   const state = {
@@ -62,12 +64,18 @@
     runsSort: 'newest',
     confirmDelRunId: '',
     recSessionId: '',
+    recStopping: false,
     recCaseName: '',
     recAuthProfile: '',
     recURL: '',
     recModule: 'uat',
+    recRecordPasswords: false,
     recSteps: [],
     recPollTimer: null,
+    compareBaseId: '',
+    compareData: null,
+    compareLoading: false,
+    compareError: '',
     cmdkOpen: false,
     cmdkQuery: '',
     cmdkIdx: 0,
@@ -84,6 +92,21 @@
     liveFailedCases: 0,
     liveDoneCases: 0,
     liveSteps: [],
+    authMode: 'password',
+    booted: false,
+    auth: {
+      auth_enabled: false,
+      authenticated: true,
+      user: null,
+      capabilities: {
+        recorder_enabled: true,
+        read_only: false,
+        force_headless: false,
+        video_enabled: true,
+        email_login: false,
+        api_key_login: false,
+      },
+    },
   };
 
   const $ = (id) => document.getElementById(id);
@@ -97,11 +120,154 @@
       .replace(/'/g, '&#39;');
   }
 
+  function stopRealtimeConnections() {
+    if (state.globalES) {
+      state.globalES.close();
+      state.globalES = null;
+    }
+    if (state.runES) {
+      state.runES.close();
+      state.runES = null;
+    }
+    if (state.liveTimer) {
+      clearInterval(state.liveTimer);
+      state.liveTimer = null;
+    }
+    if (state.recPollTimer) {
+      clearInterval(state.recPollTimer);
+      state.recPollTimer = null;
+    }
+  }
+
+  function setAuthMode(mode) {
+    state.authMode = mode === 'apikey' ? 'apikey' : 'password';
+    const passBox = $('auth-password-fields');
+    const keyBox = $('auth-apikey-fields');
+    if (passBox) passBox.style.display = state.authMode === 'password' ? '' : 'none';
+    if (keyBox) keyBox.style.display = state.authMode === 'apikey' ? '' : 'none';
+    document.querySelectorAll('#auth-tabs .auth-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.authMode === state.authMode);
+    });
+  }
+
+  function showAuthGate(errMsg) {
+    stopRealtimeConnections();
+    state.auth.authenticated = false;
+    state.booted = false;
+    const caps = state.auth.capabilities || {};
+    const tabs = $('auth-tabs');
+    if (caps.email_login && !caps.api_key_login) {
+      setAuthMode('password');
+      if (tabs) tabs.style.display = 'none';
+    } else if (!caps.email_login && caps.api_key_login) {
+      setAuthMode('apikey');
+      if (tabs) tabs.style.display = 'none';
+    } else {
+      if (tabs) tabs.style.display = '';
+      setAuthMode(state.authMode);
+    }
+    const errEl = $('auth-error');
+    if (errEl) {
+      if (errMsg) {
+        errEl.textContent = errMsg;
+        errEl.style.display = 'block';
+      } else {
+        errEl.textContent = '';
+        errEl.style.display = 'none';
+      }
+    }
+    if ($('app')) $('app').style.display = 'none';
+    if ($('auth-gate')) $('auth-gate').style.display = 'flex';
+  }
+
+  function projKey(p) {
+    return p ? (p.id || p.name || '') : '';
+  }
+
+  function showForcePasswordGate(errMsg) {
+    state.booted = false;
+    if ($('app')) $('app').style.display = 'none';
+    if ($('auth-gate')) $('auth-gate').style.display = 'none';
+    const errEl = $('fpw-error');
+    if (errEl) {
+      if (errMsg) {
+        errEl.textContent = errMsg;
+        errEl.style.display = 'block';
+      } else {
+        errEl.textContent = '';
+        errEl.style.display = 'none';
+      }
+    }
+    if ($('force-pw-gate')) $('force-pw-gate').style.display = 'flex';
+  }
+
+  function hideForcePasswordGate() {
+    if ($('fpw-error')) {
+      $('fpw-error').textContent = '';
+      $('fpw-error').style.display = 'none';
+    }
+    if ($('force-pw-gate')) $('force-pw-gate').style.display = 'none';
+  }
+
+  function hideAuthGate() {
+    if ($('auth-error')) {
+      $('auth-error').textContent = '';
+      $('auth-error').style.display = 'none';
+    }
+    if ($('auth-gate')) $('auth-gate').style.display = 'none';
+    hideForcePasswordGate();
+    if ($('app')) $('app').style.display = '';
+  }
+
+  function applyCapabilities() {
+    const authInfo = state.auth || {};
+    const caps = authInfo.capabilities || {};
+    const recLink = document.querySelector('a[data-route="recorder"]');
+    if (recLink) {
+      recLink.style.display = caps.recorder_enabled === false ? 'none' : '';
+    }
+    const ctaBtn = $('btn-sidebar-cta');
+    if (ctaBtn) {
+      ctaBtn.style.display = caps.read_only ? 'none' : '';
+    }
+    const roBadge = $('topbar-readonly-badge');
+    if (roBadge) {
+      roBadge.style.display = caps.read_only ? '' : 'none';
+    }
+    const acctNav = $('nav-account');
+    if (acctNav) {
+      acctNav.style.display = (authInfo.auth_enabled && authInfo.authenticated) ? '' : 'none';
+    }
+    const adminNav = $('nav-admin');
+    if (adminNav) {
+      adminNav.style.display = (authInfo.auth_enabled && authInfo.authenticated && authInfo.user && authInfo.user.role === 'admin') ? '' : 'none';
+    }
+    const logoutBtn = $('btn-logout');
+    if (logoutBtn) {
+      if (authInfo.auth_enabled && authInfo.authenticated) {
+        const userLabel = (authInfo.user && authInfo.user.email) ? ` (${authInfo.user.email})` : '';
+        logoutBtn.innerHTML = `${ICONS.logOut}<span>Sign Out</span>`;
+        logoutBtn.title = `Sign out${userLabel}`;
+        logoutBtn.style.display = '';
+      } else {
+        logoutBtn.style.display = 'none';
+      }
+    }
+  }
+
   async function api(url, opts) {
     const res = await fetch(url, opts);
     const txt = await res.text();
     let data = null;
     try { data = txt ? JSON.parse(txt) : null; } catch (_) { data = txt; }
+    if (res.status === 401 && url !== '/api/lite/session/login' && url !== '/api/lite/session') {
+      if (state.auth && state.auth.auth_enabled) {
+        showAuthGate('Session expired. Please sign in again.');
+      }
+    }
+    if (res.status === 403 && data && data.error === 'password_change_required') {
+      showForcePasswordGate('');
+    }
     if (!res.ok) throw new Error((data && data.error) ? data.error : (txt || res.statusText));
     return data;
   }
@@ -168,12 +334,12 @@
     if (s === 'done' || s === 'passed') {
       cls += ' badge-done';
       label = 'passed';
-    } else if (s === 'failed') {
+    } else if (s === 'failed' || s === 'cancelled') {
       cls += ' badge-failed';
-      label = 'failed';
-    } else if (s === 'running') {
+      label = s === 'cancelled' ? 'cancelled' : 'failed';
+    } else if (s === 'running' || s === 'queued') {
       cls += ' badge-running';
-      label = 'running';
+      label = s === 'queued' ? 'queued' : 'running';
     }
     return `<span class="${cls}"><span class="b-dot"></span>${esc(label)}</span>`;
   }
@@ -394,33 +560,37 @@
       sel.innerHTML = '<option value="">No projects</option>';
       state.currentProject = null;
       state.cases = [];
+      state.suites = [];
       await loadRuns();
+      render();
       return;
     }
-    let savedName = '';
-    try { savedName = localStorage.getItem('gotest_active_project') || ''; } catch (_) {}
-    const prevName = (state.currentProject && state.currentProject.name) || savedName;
+    let savedKey = '';
+    try { savedKey = localStorage.getItem('gotest_active_project') || ''; } catch (_) {}
+    const prevKey = projKey(state.currentProject) || savedKey;
     state.projects.forEach((p) => {
+      const pk = projKey(p);
       const opt = document.createElement('option');
-      opt.value = p.name;
-      opt.textContent = p.name;
-      if (p.name === prevName) opt.selected = true;
+      opt.value = pk;
+      opt.textContent = p.my_role ? `${p.name} (${p.my_role})` : p.name;
+      if (pk === prevKey || p.name === prevKey) opt.selected = true;
       sel.appendChild(opt);
     });
-    const picked = state.projects.find((p) => p.name === prevName) || state.projects[0];
-    await selectProject(picked.name);
+    const picked = state.projects.find((p) => projKey(p) === prevKey || p.name === prevKey) || state.projects[0];
+    await selectProject(projKey(picked));
   }
 
-  async function selectProject(name) {
-    state.currentProject = state.projects.find((p) => p.name === name) || null;
+  async function selectProject(keyOrName) {
+    state.currentProject = state.projects.find((p) => projKey(p) === keyOrName || p.name === keyOrName) || null;
     if (!state.currentProject) return;
-    $('global-project-select').value = state.currentProject.name;
-    try { localStorage.setItem('gotest_active_project', state.currentProject.name); } catch (_) {}
+    const pk = projKey(state.currentProject);
+    $('global-project-select').value = pk;
+    try { localStorage.setItem('gotest_active_project', pk); } catch (_) {}
     state.selectedLibCaseIDs = [];
     const [cases, suites, runs] = await Promise.all([
-      api(`/api/lite/projects/${encodeURIComponent(name)}/cases`).catch(() => []),
-      api(`/api/lite/projects/${encodeURIComponent(name)}/suites`).catch(() => []),
-      api(`/api/lite/runs?project=${encodeURIComponent(name)}`).catch(() => []),
+      api(`/api/lite/projects/${encodeURIComponent(pk)}/cases`).catch(() => []),
+      api(`/api/lite/projects/${encodeURIComponent(pk)}/suites`).catch(() => []),
+      api(`/api/lite/runs?project=${encodeURIComponent(pk)}`).catch(() => []),
     ]);
     state.cases = cases || [];
     state.suites = suites || [];
@@ -429,7 +599,8 @@
   }
 
   async function loadRuns() {
-    const q = state.currentProject ? `?project=${encodeURIComponent(state.currentProject.name)}` : '';
+    const pk = projKey(state.currentProject);
+    const q = pk ? `?project=${encodeURIComponent(pk)}` : '';
     state.runs = (await api('/api/lite/runs' + q).catch(() => [])) || [];
   }
 
@@ -465,11 +636,12 @@
       return;
     }
     try {
+      const videoAllowed = !((state.auth && state.auth.capabilities && state.auth.capabilities.video_enabled === false));
       const payload = Object.assign({
-        project: state.currentProject.name,
+        project: projKey(state.currentProject),
         uat_mode: state.optUAT,
         screenshot_mode: state.optCaptureAll ? 'all_steps' : 'evidence',
-        video: state.optVideo,
+        video: videoAllowed && state.optVideo,
         pause_on_fail: state.optPause,
         base_url: state.optBaseURL.trim(),
       }, extra || {});
@@ -487,6 +659,7 @@
 
   async function triggerRerun(runID, failedOnly) {
     try {
+      const videoAllowed = !((state.auth && state.auth.capabilities && state.auth.capabilities.video_enabled === false));
       const res = await api(`/api/lite/rerun/${encodeURIComponent(runID)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -494,7 +667,7 @@
           failed_only: !!failedOnly,
           uat_mode: state.optUAT,
           screenshot_mode: state.optCaptureAll ? 'all_steps' : 'evidence',
-          video: state.optVideo,
+          video: videoAllowed && state.optVideo,
           pause_on_fail: state.optPause,
           base_url: state.optBaseURL.trim(),
         }),
@@ -588,7 +761,10 @@
 
   async function openSpecEditorDrawer(filePath, title) {
     try {
-      const data = await api(`/api/lite/specs/file?path=${encodeURIComponent(filePath)}`);
+      const pidQuery = (state.currentProject && state.currentProject.id)
+        ? `&project_id=${encodeURIComponent(state.currentProject.id)}`
+        : '';
+      const data = await api(`/api/lite/specs/file?path=${encodeURIComponent(filePath)}${pidQuery}`);
       const body = `
         <div class="stack-3">
           <div style="font-size:11px;color:var(--text-muted);word-break:break-all;" class="font-mono">${esc(data.path)}</div>
@@ -606,11 +782,15 @@
           await api('/api/lite/specs/file', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path: data.path, content: $('drawer-yaml-editor').value }),
+            body: JSON.stringify({
+              project_id: (state.currentProject && state.currentProject.id) || '',
+              path: data.path,
+              content: $('drawer-yaml-editor').value,
+            }),
           });
           showToast('YAML spec saved', 'success');
           closeDrawer();
-          if (state.currentProject) await selectProject(state.currentProject.name);
+          if (state.currentProject) await selectProject(projKey(state.currentProject));
         } catch (err) {
           showToast(err.message, 'error');
         }
@@ -650,14 +830,15 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            project: state.currentProject.name,
+            project_id: (state.currentProject && state.currentProject.id) || '',
+            project: projKey(state.currentProject),
             filename: $('new-case-file').value.trim(),
             content: $('new-case-yaml').value,
           }),
         });
         showToast('Test case created', 'success');
         closeDrawer();
-        await selectProject(state.currentProject.name);
+        await selectProject(projKey(state.currentProject));
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -679,7 +860,10 @@
       state.route = 'suites';
       state.suiteId = parts[1] ? decodeURIComponent(parts[1]) : '';
       state.runId = null;
-    } else if (['overview', 'tests', 'runs', 'projects', 'recorder', 'doctor'].includes(parts[0])) {
+    } else if (parts[0] === 'admin' && state.auth && state.auth.user && state.auth.user.role === 'admin') {
+      state.route = 'admin';
+      state.runId = null;
+    } else if (['overview', 'tests', 'runs', 'projects', 'recorder', 'doctor', 'account'].includes(parts[0])) {
       state.route = parts[0];
       state.runId = null;
     } else {
@@ -788,6 +972,8 @@
       esc,
       showToast,
       navigate,
+      projKey,
+      loadProjects,
       selectProject,
       startRun,
       openSpecEditorDrawer,
@@ -827,6 +1013,12 @@
       case 'projects': renderProjects(root); break;
       case 'recorder': renderRecorder(root); break;
       case 'doctor': renderDoctor(root); break;
+      case 'account':
+        if (window.GoTestAdmin) window.GoTestAdmin.renderAccount(root, buildFlowContext());
+        break;
+      case 'admin':
+        if (window.GoTestAdmin) window.GoTestAdmin.renderAdmin(root, buildFlowContext());
+        break;
       default: renderOverview(root);
     }
   }
@@ -922,6 +1114,16 @@
             <button id="ov-run-suite" class="btn btn-primary">${ICONS.play} Run Suite (${state.cases.length})</button>
           </div>
         </div>
+
+        ${!proj ? `
+          <div class="card" style="padding:18px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div>
+              <div style="font-weight:600;">Your workspace is empty</div>
+              <div style="font-size:12.5px;color:var(--text-muted);margin-top:2px;">Create your first project or ask a teammate to share an existing project with you.</div>
+            </div>
+            <a href="#/projects" class="btn btn-primary">Create First Project</a>
+          </div>
+        ` : ''}
 
         ${active.length > 0 ? `
           <div class="section-card reveal">
@@ -1113,7 +1315,13 @@
         <div class="options-bar">
           <label class="switch-label"><input type="checkbox" class="switch-input" id="sw-uat" ${state.optUAT ? 'checked' : ''} /><span class="switch"></span><span>UAT Mode (Watch Chrome)</span></label>
           <label class="switch-label"><input type="checkbox" class="switch-input" id="sw-capture-all" ${state.optCaptureAll ? 'checked' : ''} /><span class="switch"></span><span>Screenshot All Steps</span></label>
-          <label class="switch-label"><input type="checkbox" class="switch-input" id="sw-video" ${state.optVideo ? 'checked' : ''} /><span class="switch"></span><span>Record Video (.webm)</span></label>
+          ${(() => {
+            const videoAllowed = !((state.auth && state.auth.capabilities && state.auth.capabilities.video_enabled === false));
+            if (!videoAllowed) {
+              return `<label class="switch-label" style="opacity:0.55;cursor:not-allowed;" title="Video recording disabled on server (GOTEST_ALLOW_VIDEO=false)"><input type="checkbox" class="switch-input" id="sw-video" disabled /><span class="switch"></span><span>Record Video (Off)</span></label>`;
+            }
+            return `<label class="switch-label"><input type="checkbox" class="switch-input" id="sw-video" ${state.optVideo ? 'checked' : ''} /><span class="switch"></span><span>Record Video (.webm)</span></label>`;
+          })()}
           <label class="switch-label"><input type="checkbox" class="switch-input" id="sw-pause" ${state.optPause ? 'checked' : ''} /><span class="switch"></span><span>Pause on Fail</span></label>
           <div style="margin-left:auto;display:flex;align-items:center;gap:8px;">
             <span style="font-size:11px;color:var(--text-muted);">Target URL:</span>
@@ -1165,6 +1373,12 @@
                     <span class="font-mono" style="font-size:11px;color:var(--text-muted);">${esc(c.id)}</span>
                     <span class="badge">${esc((c.type || 'ui').toUpperCase())}</span>
                     ${c.module ? `<span class="badge">${esc(c.module)}</span>` : ''}
+                    ${c.requirement_id ? `<span class="badge" title="Requirement ID">REQ: ${esc(c.requirement_id)}</span>` : ''}
+                    ${(c.dataset && c.dataset.length > 0) || c.dataset_file ? `<span class="badge badge-cyan" title="Data-driven test">Dataset</span>` : ''}
+                    ${(c.assertion_count || 0) > 0
+                      ? `<span class="badge badge-done tabular" title="Explicit business assertions in scenario">✓ ${c.assertion_count} asserts</span>`
+                      : `<span class="badge badge-amber" title="0 explicit assertions (relies only on passive guards)">Smoke Only</span>`}
+                    ${c.has_literal_secret ? `<span class="badge badge-failed" title="Literal password in YAML: move to .env.local using \${VAR} before git commit">Literal Secret</span>` : ''}
                     <span class="tag-pill ${c.auth_profile ? 'role' : ''}">👤 ${esc(c.auth_profile || 'Public')}</span>
                     ${roleSwitches > 0 ? `<span class="tag-pill">🔀 ${roleSwitches}x Role Switch</span>` : ''}
                   </div>
@@ -1190,7 +1404,10 @@
     $('lib-module').onchange = (e) => { state.libModule = e.target.value; renderTests(root); };
     $('sw-uat').onchange = (e) => { state.optUAT = e.target.checked; };
     $('sw-capture-all').onchange = (e) => { state.optCaptureAll = e.target.checked; };
-    $('sw-video').onchange = (e) => { state.optVideo = e.target.checked; };
+    $('sw-video').onchange = (e) => {
+      const videoAllowed = !((state.auth && state.auth.capabilities && state.auth.capabilities.video_enabled === false));
+      state.optVideo = videoAllowed && e.target.checked;
+    };
     $('sw-pause').onchange = (e) => { state.optPause = e.target.checked; };
     $('lib-baseurl').oninput = (e) => { state.optBaseURL = e.target.value; };
     $('btn-new-flow').onclick = () => {
@@ -1244,7 +1461,7 @@
     const runs = state.runs || [];
     const q = state.runsQuery.toLowerCase();
     let list = runs.filter((r) => {
-      if (state.runsGroup === 'active' && r.state !== 'running') return false;
+      if (state.runsGroup === 'active' && r.state !== 'running' && r.state !== 'queued') return false;
       if (state.runsGroup === 'passed' && r.state !== 'done') return false;
       if (state.runsGroup === 'failed' && r.state !== 'failed') return false;
       if (q) {
@@ -1378,6 +1595,10 @@
     if (!id) { navigate('#/runs'); return; }
     clearLiveState();
     state.confirmDelRunId = '';
+    state.compareBaseId = '';
+    state.compareData = null;
+    state.compareLoading = false;
+    state.compareError = '';
     try {
       const [run, evts] = await Promise.all([
         api(`/api/lite/runs/${encodeURIComponent(id)}`),
@@ -1470,11 +1691,13 @@
               ` : ''}
             </div>
             <div class="header-actions">
-              ${run.state === 'running' ? `<button id="rd-cancel" class="btn btn-danger">${ICONS.x} Stop</button>` : ''}
+              ${(run.state === 'running' || run.state === 'queued') ? `<button id="rd-cancel" class="btn btn-danger">${ICONS.x} Stop</button>` : ''}
               <button id="rd-rerun" class="btn btn-primary">${ICONS.rotate} Rerun</button>
               ${(run.failed_case_ids && run.failed_case_ids.length > 0) ? `<button id="rd-rerun-fail" class="btn btn-outline">${ICONS.rotate} Rerun Failed</button>` : ''}
               ${run.report_path ? `<a href="/api/lite/runs/${encodeURIComponent(run.id)}/report" target="_blank" rel="noopener" class="btn btn-outline">${ICONS.fileText} UAT Report / PDF</a>` : ''}
-              ${run.state !== 'running' ? (confirmingDel
+              ${(run.state !== 'running' && run.state !== 'queued') ? `<a href="/api/lite/runs/${encodeURIComponent(run.id)}/junit" class="btn btn-outline">JUnit XML</a>` : ''}
+              ${(run.state !== 'running' && run.state !== 'queued') ? `<button id="rd-open-compare" class="btn btn-outline">Compare</button>` : ''}
+              ${(run.state !== 'running' && run.state !== 'queued') ? (confirmingDel
                 ? `<button id="rd-delete-confirm" class="btn btn-danger">${ICONS.x} Confirm Delete?</button>
                    <button id="rd-delete-cancel" class="btn btn-outline">Cancel</button>`
                 : `<button id="rd-delete-run" class="btn btn-outline" style="color:var(--rose);border-color:var(--rose-border);">Delete</button>`
@@ -1584,6 +1807,7 @@
             <button class="tab-btn ${state.runTab === 'shots' ? 'active' : ''}" data-rtab="shots">Screenshots <span class="tab-pill">${shots.length}</span></button>
             <button class="tab-btn ${state.runTab === 'api' ? 'active' : ''}" data-rtab="api">API Inspector <span class="tab-pill">${apiLogs.length}</span></button>
             <button class="tab-btn ${state.runTab === 'events' ? 'active' : ''}" data-rtab="events">Event Log <span class="tab-pill">${state.runEvents.length}</span></button>
+            ${run.state !== 'running' ? `<button class="tab-btn ${state.runTab === 'compare' ? 'active' : ''}" data-rtab="compare">Compare</button>` : ''}
           </div>
           <div id="rd-tab-content"></div>
         </div>
@@ -1610,6 +1834,12 @@
     if ($('rd-delete-run')) $('rd-delete-run').onclick = () => { state.confirmDelRunId = run.id; drawRunDetail(root); };
     if ($('rd-delete-cancel')) $('rd-delete-cancel').onclick = () => { state.confirmDelRunId = ''; drawRunDetail(root); };
     if ($('rd-delete-confirm')) $('rd-delete-confirm').onclick = () => deleteRun(run.id);
+    if ($('rd-open-compare')) {
+      $('rd-open-compare').onclick = () => {
+        state.runTab = 'compare';
+        drawRunDetail(root);
+      };
+    }
     root.querySelectorAll('[data-jump-case-idx]').forEach((b) => {
       b.onclick = () => {
         state.runTab = 'steps';
@@ -1726,7 +1956,13 @@
           ` : ''}
           <div class="case-summary-bar">
             <div style="min-width:0;flex:1;">
-              <div style="font-weight:600;font-size:13px;color:var(--text-primary);">${esc(curCase.name || curCase.id)}</div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span style="font-weight:600;font-size:13px;color:var(--text-primary);">${esc(curCase.name || curCase.id)}</span>
+                ${curCase.requirement_id ? `<span class="badge">REQ: ${esc(curCase.requirement_id)}</span>` : ''}
+                ${(curCase.assertion_count || 0) > 0
+                  ? `<span class="badge badge-done tabular">Verified · ${curCase.assertion_count} asserts</span>`
+                  : `<span class="badge badge-amber">Smoke Only</span>`}
+              </div>
               <div class="font-mono" style="font-size:11px;color:var(--text-muted);">${esc(curCase.id)}</div>
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex-shrink:0;">
@@ -1773,7 +2009,7 @@
                   </div>
                   <div style="font-weight:600;font-size:13.5px;">${esc(curStep.name)}</div>
                   <div class="font-mono" style="font-size:11.5px;padding:8px 10px;border-radius:var(--radius-sm);background:var(--bg-card);border:1px solid var(--border);word-break:break-all;">
-                    action=${esc(curStep.action)}<br/>target=${esc(curStep.target || '-')}<br/>url=${esc(curStep.url || '-')}
+                    action=${esc(curStep.action)}<br/>target=${esc(curStep.target || '-')}${curStep.used_fallback ? `<br/>fallback=${esc(curStep.used_fallback)}` : ''}<br/>url=${esc(curStep.url || '-')}
                   </div>
                   ${curStep.error ? `<div class="alert-card danger" style="font-size:12px;">${esc(curStep.error)}</div>` : ''}
                   ${previewShot ? `
@@ -1859,16 +2095,33 @@
       if (guards.length === 0) {
         box.innerHTML = `<div class="empty-state"><div class="empty-icon" style="color:var(--emerald);background:var(--emerald-bg);">${ICONS.shield}</div><div style="font-weight:600;">Zero Passive Guard Violations</div><div style="font-size:12px;color:var(--text-muted);">All 4 guards + app log delta passed cleanly.</div></div>`;
       } else {
-        box.innerHTML = `<div class="stack-2">${guards.map((g) => `
-          <div class="alert-card danger">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
+        const formatBody = (raw) => {
+          const s = String(raw || '').trim();
+          if (s.startsWith('{') || s.startsWith('[')) {
+            try { return JSON.stringify(JSON.parse(s), null, 2); } catch (_) {}
+          }
+          return s;
+        };
+        box.innerHTML = `<div class="stack-2">${guards.map((g) => {
+          const hasExtra = !!(g.method || g.request_body || g.response_body || g.details);
+          return `<div class="alert-card danger">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <span class="badge badge-failed">${esc(g.category)} ${g.status ? `· HTTP ${g.status}` : ''}</span>
               ${g.step_name ? `<span style="font-size:11px;color:var(--text-muted);">Step ${g.step_index}: ${esc(g.step_name)}</span>` : ''}
             </div>
             <div style="font-size:12.5px;font-weight:500;margin-top:6px;">${esc(g.message)}</div>
             ${g.url ? `<div class="font-mono" style="font-size:11px;color:var(--text-muted);margin-top:4px;word-break:break-all;">${esc(g.url)}</div>` : ''}
-          </div>
-        `).join('')}</div>`;
+            ${hasExtra ? `
+              <details ${g.category === 'http_error' ? 'open' : ''} style="margin-top:8px;">
+                <summary style="font-size:11.5px;font-weight:600;cursor:pointer;">Inspect Redacted Payload / Details</summary>
+                ${g.method ? `<div style="font-size:11px;margin-top:6px;color:var(--text-secondary);"><strong>${esc(g.method)}</strong>${g.content_type ? ` · <code>${esc(g.content_type)}</code>` : ''}</div>` : ''}
+                ${g.request_body ? `<div style="margin-top:6px;"><div class="stat-label">Request Payload</div><pre class="guard-payload">${esc(formatBody(g.request_body))}</pre></div>` : ''}
+                ${g.response_body ? `<div style="margin-top:6px;"><div class="stat-label">Response Body (Redacted)</div><pre class="guard-payload">${esc(formatBody(g.response_body))}</pre></div>`
+                  : (g.details ? `<div style="margin-top:6px;"><div class="stat-label">Details</div><pre class="guard-payload">${esc(g.details)}</pre></div>` : '')}
+              </details>
+            ` : ''}
+          </div>`;
+        }).join('')}</div>`;
       }
     } else if (state.runTab === 'video') {
       if (vids.length === 0) {
@@ -1911,6 +2164,93 @@
           </div>
         `).join('')}</div>`;
       }
+    } else if (state.runTab === 'compare') {
+      const candidates = (state.runs || []).filter((r) => r.id !== run.id && r.project_name === run.project_name && r.state !== 'running');
+      if (candidates.length === 0) {
+        box.innerHTML = `<div class="empty-state"><div style="font-weight:600;">No Prior Baseline Run</div><div style="font-size:12px;color:var(--text-muted);">Run another test in ${esc(run.project_name)} to compare regressions and latency deltas.</div></div>`;
+      } else {
+        if (!state.compareBaseId || !candidates.some((c) => c.id === state.compareBaseId)) {
+          state.compareBaseId = candidates[0].id;
+          state.compareData = null;
+          state.compareError = '';
+        }
+        if (!state.compareData && !state.compareLoading && !state.compareError) {
+          state.compareLoading = true;
+          api(`/api/lite/runs/compare?base=${encodeURIComponent(state.compareBaseId)}&target=${encodeURIComponent(run.id)}`)
+            .then((data) => {
+              state.compareData = data;
+              state.compareLoading = false;
+              if (state.route === 'run_detail' && state.runId === run.id && state.runTab === 'compare') drawRunDetail(root);
+            })
+            .catch((err) => {
+              state.compareError = err.message || 'Compare failed';
+              state.compareLoading = false;
+              if (state.route === 'run_detail' && state.runId === run.id && state.runTab === 'compare') drawRunDetail(root);
+            });
+        }
+        const diff = state.compareData ? state.compareData.diff : null;
+        box.innerHTML = `
+          <div class="stack-3">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:space-between;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span class="stat-label" style="margin:0;">Baseline Run:</span>
+                <select id="rd-compare-base" class="input" style="width:auto;min-width:260px;">
+                  ${candidates.map((c) => `<option value="${esc(c.id)}" ${c.id === state.compareBaseId ? 'selected' : ''}>${esc(c.id.slice(0, 8))} · ${esc(c.state)} · ${new Date(c.created_at).toLocaleString()}</option>`).join('')}
+                </select>
+              </div>
+              <button id="rd-compare-refresh" class="btn btn-outline btn-xs">${ICONS.rotate} Refresh Diff</button>
+            </div>
+            ${state.compareLoading ? `<div class="empty-state"><div>Comparing runs...</div></div>`
+              : state.compareError ? `<div class="alert-card danger">${esc(state.compareError)}</div>`
+              : diff ? `
+                <div class="alert-card ${diff.failed_delta > 0 ? 'danger' : ''}" style="background:var(--bg-subtle);border:1px solid var(--border);">
+                  <strong>${esc(diff.summary)}</strong>
+                  <div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:8px;font-size:12px;">
+                    <span class="tabular">Passed Δ: <strong>${diff.passed_delta >= 0 ? `+${diff.passed_delta}` : diff.passed_delta}</strong></span>
+                    <span class="tabular">Failed Δ: <strong>${diff.failed_delta >= 0 ? `+${diff.failed_delta}` : diff.failed_delta}</strong></span>
+                    <span class="tabular">Duration Δ: <strong>${diff.duration_delta_ms >= 0 ? `+${diff.duration_delta_ms}` : diff.duration_delta_ms} ms</strong></span>
+                  </div>
+                </div>
+                ${(diff.new_failures && diff.new_failures.length) ? `<div class="alert-card danger"><strong>New Regressions:</strong> ${diff.new_failures.map((n) => `<code>${esc(n)}</code>`).join(', ')}</div>` : ''}
+                ${(diff.recovered && diff.recovered.length) ? `<div class="card" style="background:var(--emerald-bg);border-color:var(--emerald-border);"><strong>Recovered:</strong> ${diff.recovered.map((n) => `<code>${esc(n)}</code>`).join(', ')}</div>` : ''}
+                ${(diff.case_diffs && diff.case_diffs.length) ? `
+                  <table class="diff-table">
+                    <thead><tr><th>Case</th><th>Baseline</th><th>Current</th><th>Change</th><th>Duration Δ</th></tr></thead>
+                    <tbody>
+                      ${diff.case_diffs.map((cd) => `
+                        <tr>
+                          <td><strong>${esc(cd.name)}</strong><br><code style="font-size:11px;color:var(--text-muted);">${esc(cd.id)}</code></td>
+                          <td>${esc(cd.status_a)} (${formatDuration(cd.duration_a_ms)})</td>
+                          <td>${esc(cd.status_b)} (${formatDuration(cd.duration_b_ms)})</td>
+                          <td>
+                            <span class="badge ${cd.change === 'regressed' ? 'badge-failed' : (cd.change === 'recovered' ? 'badge-done' : '')}">${esc(cd.change)}</span>
+                            ${cd.slowdown ? `<span class="badge badge-amber" style="margin-left:4px;">Slowdown</span>` : ''}
+                          </td>
+                          <td class="tabular">${cd.duration_delta_ms >= 0 ? `+${cd.duration_delta_ms}` : cd.duration_delta_ms} ms</td>
+                        </tr>
+                      `).join('')}
+                    </tbody>
+                  </table>
+                ` : ''}
+              ` : ''}
+          </div>
+        `;
+        if ($('rd-compare-base')) {
+          $('rd-compare-base').onchange = (e) => {
+            state.compareBaseId = e.target.value;
+            state.compareData = null;
+            state.compareError = '';
+            drawRunDetail(root);
+          };
+        }
+        if ($('rd-compare-refresh')) {
+          $('rd-compare-refresh').onclick = () => {
+            state.compareData = null;
+            state.compareError = '';
+            drawRunDetail(root);
+          };
+        }
+      }
     }
 
     box.querySelectorAll('[data-zoom]').forEach((el) => {
@@ -1921,9 +2261,12 @@
   // --- View 5: Projects & Roles ---
   function renderProjects(root) {
     const p = state.currentProject;
+    const pk = projKey(p);
     const uiCount = state.cases.filter((c) => c.type === 'ui').length;
     const apiCount = state.cases.filter((c) => c.type === 'api').length;
     const authEntries = p && p.auth_profiles ? Object.entries(p.auth_profiles) : [];
+    const caps = (state.auth && state.auth.capabilities) || {};
+    const canEdit = p ? (!caps.read_only && (p.my_role !== 'viewer')) : !caps.read_only;
 
     root.innerHTML = `
       <div class="stack-5 reveal">
@@ -1941,10 +2284,10 @@
             <div class="section-body stack-3">
               <div><label class="stat-label" style="display:block;">Project Name</label><input id="np-name" class="input" placeholder="e-lang-sandbox" /></div>
               <div><label class="stat-label" style="display:block;">Application Base URL</label><input id="np-url" class="input" placeholder="http://127.0.0.1:8082" /></div>
-              <div><label class="stat-label" style="display:block;">Allowed Hosts</label><input id="np-allow" class="input" value="localhost, 127.0.0.1" /></div>
-              <div><label class="stat-label" style="display:block;">Denied Hosts (Safety Block)</label><input id="np-deny" class="input" value="10.15.36.191" /></div>
+              <div><label class="stat-label" style="display:block;">Allowed Hosts</label><input id="np-allow" class="input" value="${caps.multi_user ? '' : 'localhost, 127.0.0.1'}" placeholder="${caps.multi_user ? 'Leave blank for any public HTTP/HTTPS' : 'localhost, 127.0.0.1'}" /></div>
+              <div><label class="stat-label" style="display:block;">Denied Hosts (Safety Block)</label><input id="np-deny" class="input" value="" placeholder="Optional per-project deny hosts" /></div>
               <div><label class="stat-label" style="display:block;">Loading Spinner Selectors</label><input id="np-spin" class="input" value=".dataTables_processing, .spinner-border" /></div>
-              <button id="np-submit" class="btn btn-primary btn-full" style="padding:9px;">Create Project &amp; Starter Spec</button>
+              <button id="np-submit" class="btn btn-primary btn-full" style="padding:9px;" ${caps.read_only ? 'disabled' : ''}>Create Project &amp; Starter Spec</button>
             </div>
           </div>
 
@@ -1958,12 +2301,18 @@
             <div class="section-card">
               <div class="section-head"><h2 class="section-title">Project Inventory</h2><span class="tabular" style="font-size:11px;color:var(--text-muted);">${state.projects.length} total</span></div>
               <div class="section-body stack-2">
-                ${state.projects.map((proj) => `
-                  <button type="button" class="list-row clickable ${p && p.name === proj.name ? 'selected' : ''}" data-pick-proj="${esc(proj.name)}" style="border:1px solid var(--border);border-radius:var(--radius-sm);">
+                ${state.projects.length === 0 ? `<div style="font-size:12.5px;color:var(--text-muted);">No projects yet in your workspace. Create your first project using the form on the left.</div>` : state.projects.map((proj) => {
+                  const ipk = projKey(proj);
+                  return `
+                  <button type="button" class="list-row clickable ${pk && pk === ipk ? 'selected' : ''}" data-pick-proj="${esc(ipk)}" style="border:1px solid var(--border);border-radius:var(--radius-sm);">
                     <div class="list-row-main"><div class="list-row-title" style="font-weight:600;">${esc(proj.name)}</div><div class="font-mono" style="font-size:11px;color:var(--text-muted);">${esc(proj.base_url || 'No base_url')}</div></div>
-                    <span class="badge">${esc((proj.safety && proj.safety.allowed_hosts ? proj.safety.allowed_hosts : []).join(', ') || 'any host')}</span>
+                    <div style="display:flex;gap:6px;align-items:center;">
+                      ${proj.my_role ? `<span class="badge badge-cyan">${esc(proj.my_role)}</span>` : ''}
+                      <span class="badge">${esc((proj.safety && proj.safety.allowed_hosts ? proj.safety.allowed_hosts : []).join(', ') || 'any public host')}</span>
+                    </div>
                   </button>
-                `).join('')}
+                `;
+                }).join('')}
               </div>
             </div>
 
@@ -1971,7 +2320,7 @@
               <div class="section-card">
                 <div class="section-head">
                   <h2 class="section-title">Configuration: ${esc(p.name)}</h2>
-                  <button id="proj-edit-yaml" class="btn btn-outline btn-xs">${ICONS.pencil} Edit project.yaml</button>
+                  ${canEdit ? `<button id="proj-edit-yaml" class="btn btn-outline btn-xs">${ICONS.pencil} Edit project.yaml</button>` : `<span class="badge">Viewer Read-Only</span>`}
                 </div>
                 <div class="section-body stack-3">
                   <div class="grid-2">
@@ -1989,7 +2338,7 @@
                   <div>
                     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap;">
                       <p class="stat-label" style="margin:0;">Auth Roles (Reusable Sessions)</p>
-                      ${authEntries.length > 0 ? `<button class="btn btn-primary btn-xs" id="proj-auth-login-all">${ICONS.play} Login All (${authEntries.length})</button>` : ''}
+                      ${(canEdit && authEntries.length > 0) ? `<button class="btn btn-primary btn-xs" id="proj-auth-login-all">${ICONS.play} Login All (${authEntries.length})</button>` : ''}
                     </div>
                     ${authEntries.length === 0 ? '<p style="font-size:12px;color:var(--text-muted);">No auth_profiles defined in project.yaml.</p>' : `
                       <div class="stack-2">${authEntries.map(([k, prof]) => `
@@ -2004,13 +2353,14 @@
                             </div>
                             <div class="font-mono" style="font-size:11px;color:var(--text-muted);margin-top:3px;">${esc(prof.storage_state || '')}${prof.check_url ? ` · default URL: ${esc(prof.check_url)}` : ''}</div>
                           </div>
-                          <button class="btn btn-primary btn-xs" data-auth-login="${esc(k)}">${ICONS.play} Login &amp; Save Session</button>
+                          ${canEdit ? `<button class="btn btn-primary btn-xs" data-auth-login="${esc(k)}">${ICONS.play} Login &amp; Save Session</button>` : ''}
                         </div>
                       `).join('')}</div>
                     `}
                   </div>
                 </div>
               </div>
+              <div id="proj-extras-root" class="stack-5"></div>
             ` : ''}
           </div>
         </div>
@@ -2033,13 +2383,16 @@
         });
         showToast(`Project "${created.name}" created`, 'success');
         await loadProjects();
-        await selectProject(created.name);
+        await selectProject(projKey(created));
       } catch (e) {
         showToast(e.message, 'error');
       }
     };
     root.querySelectorAll('[data-pick-proj]').forEach((b) => { b.onclick = () => selectProject(b.dataset.pickProj); });
-    if ($('proj-edit-yaml') && p) $('proj-edit-yaml').onclick = () => openSpecEditorDrawer(`${p.dir}/project.yaml`, 'project.yaml');
+    if ($('proj-edit-yaml') && p) $('proj-edit-yaml').onclick = () => openSpecEditorDrawer(p.dir ? `${p.dir}/project.yaml` : 'project.yaml', 'project.yaml');
+    if ($('proj-extras-root') && p && window.GoTestAdmin) {
+      window.GoTestAdmin.renderProjectExtras($('proj-extras-root'), buildFlowContext(), p);
+    }
     if ($('proj-auth-login-all') && p) {
       const btnAll = $('proj-auth-login-all');
       btnAll.onclick = async () => {
@@ -2049,7 +2402,7 @@
           const resp = await api('/api/lite/auth/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ project: p.name, all: true, headed: false }),
+            body: JSON.stringify({ project: pk, all: true, headed: false }),
           });
           if (resp && resp.failed > 0 && resp.results) {
             const failedNames = Object.entries(resp.results)
@@ -2076,7 +2429,7 @@
           await api('/api/lite/auth/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ project: p.name, profile: b.dataset.authLogin, headed: true }),
+            body: JSON.stringify({ project: pk, profile: b.dataset.authLogin, headed: true }),
           });
           showToast(`Session saved for "${b.dataset.authLogin}"`, 'success');
           await loadProjects();
@@ -2107,6 +2460,26 @@
 
   // --- View 6: Record New Flow ---
   function renderRecorder(root) {
+    const caps = (state.auth && state.auth.capabilities) || {};
+    if (caps.recorder_enabled === false) {
+      root.innerHTML = `
+        <div class="stack-5 reveal">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Browser Recorder Disabled</h1>
+              <p class="page-sub">Interactive Chrome recording is disabled on this headless server (<code>GOTEST_DISABLE_RECORDER=true</code>)</p>
+            </div>
+          </div>
+          <div class="section-card">
+            <div class="section-body stack-3">
+              <div style="font-weight:600;color:var(--text-primary);">${ICONS.lock} Recommended Workflow</div>
+              <p style="margin:0;color:var(--text-secondary);">Record user flows on your local workstation using <code>gotest-agent ui</code> or <code>gotest-agent record</code>, review/commit the generated YAML case spec, then execute it deterministically headless from this dashboard or CLI.</p>
+            </div>
+          </div>
+        </div>
+      `;
+      return;
+    }
     const proj = state.currentProject || {};
     const authEntries = proj.auth_profiles ? Object.entries(proj.auth_profiles) : [];
     const activeRole = state.recAuthProfile || '';
@@ -2140,6 +2513,21 @@
               </div>
               <div><label class="stat-label" style="display:block;" for="rec-url">Start URL</label><input id="rec-url" class="input" value="${esc(defURL)}" ${recording ? 'disabled' : ''} /></div>
               <div><label class="stat-label" style="display:block;" for="rec-mod">Module / Feature</label><input id="rec-mod" class="input" value="${esc(defMod)}" ${recording ? 'disabled' : ''} /></div>
+              <div style="padding:10px 12px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg-subtle);">
+                <label class="switch-label" style="justify-content:space-between;width:100%;">
+                  <span style="display:flex;align-items:center;gap:8px;font-weight:600;color:var(--text-primary);">${ICONS.key} Record &amp; auto-vault password (.env.local)</span>
+                  <span>
+                    <input type="checkbox" class="switch-input" id="rec-record-passwords" ${state.recRecordPasswords ? 'checked' : ''} ${recording ? 'disabled' : ''} />
+                    <span class="switch"></span>
+                  </span>
+                </label>
+                <div id="rec-pass-warn" class="${state.recRecordPasswords ? '' : 'hidden'}" style="margin-top:8px;padding:7px 9px;border-radius:6px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);color:var(--amber);font-size:11px;line-height:1.45;">
+                  ${ICONS.alert} Password otomatis disimpan ke <code>.env.local</code> (gitignored) dan YAML hanya menulis placeholder <code>\${REC_PASS_...}</code> sehingga tetap aman di-commit &amp; siap di-run ulang 1 klik.
+                </div>
+                <div style="margin-top:6px;font-size:11px;color:var(--text-muted);line-height:1.45;">
+                  Di dalam Chrome tersedia toolbar melayang &amp; shortcut: <code>Alt+Click</code> (Assert Text), <code>Alt+V</code> (Visible), <code>Alt+U</code> (URL), <code>Alt+S</code> (Screenshot).
+                </div>
+              </div>
               <details class="flow-details">
                 <summary>Advanced YAML File &amp; Case ID</summary>
                 <div class="flow-details-body stack-2">
@@ -2190,6 +2578,12 @@
     if ($('rec-out')) $('rec-out').oninput = () => { $('rec-out').dataset.touched = '1'; };
     if ($('rec-url')) $('rec-url').oninput = (e) => { state.recURL = e.target.value; };
     if ($('rec-mod')) $('rec-mod').oninput = (e) => { state.recModule = e.target.value; };
+    if ($('rec-record-passwords')) {
+      $('rec-record-passwords').onchange = (e) => {
+        state.recRecordPasswords = !!e.target.checked;
+        if ($('rec-pass-warn')) $('rec-pass-warn').classList.toggle('hidden', !state.recRecordPasswords);
+      };
+    }
     if ($('rec-auth-profile')) {
       $('rec-auth-profile').onchange = (e) => {
         state.recAuthProfile = e.target.value;
@@ -2215,25 +2609,56 @@
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              project: state.currentProject.name,
+              project: projKey(state.currentProject),
               url: state.recURL,
               case_id: caseID,
               case_name: caseName,
               auth_profile: authProf,
               module: state.recModule,
               out_file: outFile,
+              record_passwords: !!state.recRecordPasswords,
             }),
           });
           state.recSessionId = res.session_id;
+          state.recStopping = false;
           state.recSteps = [];
           clearInterval(state.recPollTimer);
-          state.recPollTimer = setInterval(async () => {
-            if (!state.recSessionId) return;
-            const st = await api(`/api/lite/record/status/${encodeURIComponent(state.recSessionId)}`).catch(() => null);
-            if (st && st.steps) {
-              state.recSteps = st.steps;
-              if (state.route === 'recorder') renderRecorder($('view-root'));
+          const finishRecording = async () => {
+            if (!state.recSessionId || state.recStopping) return;
+            state.recStopping = true;
+            clearInterval(state.recPollTimer);
+            const sid = state.recSessionId;
+            try {
+              const stopRes = await api('/api/lite/record/stop', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ session_id: sid }),
+              });
+              state.recSessionId = '';
+              state.recStopping = false;
+              const vaultNote = (stopRes.vaulted_keys && stopRes.vaulted_keys.length)
+                ? ` (${stopRes.vaulted_keys.length} secret vaulted to .env.local)`
+                : '';
+              showToast(`Saved ${stopRes.steps} steps to ${stopRes.path}${vaultNote}`, 'success');
+              if (state.currentProject) await selectProject(projKey(state.currentProject));
+              navigate(stopRes.case_id ? `#/flow/${encodeURIComponent(stopRes.case_id)}` : '#/tests');
+            } catch (e) {
+              state.recStopping = false;
+              showToast(e.message, 'error');
             }
+          };
+          state.recPollTimer = setInterval(async () => {
+            if (!state.recSessionId || state.recStopping) return;
+            const st = await api(`/api/lite/record/status/${encodeURIComponent(state.recSessionId)}`).catch(() => null);
+            if (!st) return;
+            if (st.steps) {
+              state.recSteps = st.steps;
+            }
+            if (st.active === false) {
+              await finishRecording();
+              return;
+            }
+            if (state.route === 'recorder') renderRecorder($('view-root'));
           }, 900);
           renderRecorder(root);
         } catch (e) {
@@ -2244,6 +2669,8 @@
 
     if ($('rec-stop')) {
       $('rec-stop').onclick = async () => {
+        if (!state.recSessionId || state.recStopping) return;
+        state.recStopping = true;
         clearInterval(state.recPollTimer);
         try {
           const res = await api('/api/lite/record/stop', {
@@ -2252,10 +2679,15 @@
             body: JSON.stringify({ session_id: state.recSessionId }),
           });
           state.recSessionId = '';
-          showToast(`Saved ${res.steps} steps to ${res.path}`, 'success');
-          if (state.currentProject) await selectProject(state.currentProject.name);
+          state.recStopping = false;
+          const vaultNote = (res.vaulted_keys && res.vaulted_keys.length)
+            ? ` (${res.vaulted_keys.length} secret vaulted to .env.local)`
+            : '';
+          showToast(`Saved ${res.steps} steps to ${res.path}${vaultNote}`, 'success');
+          if (state.currentProject) await selectProject(projKey(state.currentProject));
           navigate(res.case_id ? `#/flow/${encodeURIComponent(res.case_id)}` : '#/tests');
         } catch (e) {
+          state.recStopping = false;
           showToast(e.message, 'error');
         }
       };
@@ -2297,6 +2729,143 @@
     $('doc-recheck').onclick = () => loadDoctor();
   }
 
+  function initAuthEvents() {
+    document.querySelectorAll('#auth-tabs .auth-tab').forEach((btn) => {
+      btn.onclick = () => setAuthMode(btn.dataset.authMode);
+    });
+    const form = $('auth-form');
+    if (form) {
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const submitBtn = $('auth-submit');
+        if (submitBtn) submitBtn.disabled = true;
+        if ($('auth-error')) $('auth-error').style.display = 'none';
+        try {
+          const body = state.authMode === 'apikey'
+            ? { api_key: ($('auth-apikey') ? $('auth-apikey').value : '').trim() }
+            : { email: ($('auth-email') ? $('auth-email').value : '').trim(), password: $('auth-password') ? $('auth-password').value : '' };
+          await api('/api/lite/session/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          if ($('auth-password')) $('auth-password').value = '';
+          if ($('auth-apikey')) $('auth-apikey').value = '';
+          await bootstrap();
+        } catch (err) {
+          if ($('auth-error')) {
+            $('auth-error').textContent = err.message || 'Sign in failed';
+            $('auth-error').style.display = 'block';
+          }
+        } finally {
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      };
+    }
+    const fpwForm = $('fpw-form');
+    if (fpwForm) {
+      fpwForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const cur = $('fpw-current') ? $('fpw-current').value : '';
+        const np = $('fpw-new') ? $('fpw-new').value : '';
+        const cp = $('fpw-confirm') ? $('fpw-confirm').value : '';
+        const errEl = $('fpw-error');
+        const setErr = (msg) => {
+          if (!errEl) return;
+          errEl.textContent = msg;
+          errEl.style.display = msg ? 'block' : 'none';
+        };
+        if (np.length < 8) {
+          setErr('New password must be at least 8 characters');
+          return;
+        }
+        if (np !== cp) {
+          setErr('New password confirmation does not match');
+          return;
+        }
+        setErr('');
+        const submitBtn = $('fpw-submit');
+        if (submitBtn) submitBtn.disabled = true;
+        try {
+          await api('/api/lite/account/password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ current_password: cur, new_password: np }),
+          });
+          if ($('fpw-current')) $('fpw-current').value = '';
+          if ($('fpw-new')) $('fpw-new').value = '';
+          if ($('fpw-confirm')) $('fpw-confirm').value = '';
+          hideForcePasswordGate();
+          await bootstrap();
+        } catch (err) {
+          setErr(err.message || 'Password update failed');
+        } finally {
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      };
+    }
+
+    const doSignOut = async () => {
+      if (state.globalES) { state.globalES.close(); state.globalES = null; }
+      if (state.runES) { state.runES.close(); state.runES = null; }
+      state.projects = [];
+      state.currentProject = null;
+      state.cases = [];
+      state.suites = [];
+      state.runs = [];
+      state.booted = false;
+      try {
+        if (window.location.hash && window.location.hash !== '#/overview') {
+          window.location.hash = '#/overview';
+        }
+      } catch (_) {}
+      try {
+        await api('/api/lite/session/logout', { method: 'POST' });
+      } catch (_) {}
+      await bootstrap();
+    };
+
+    const logoutBtn = $('btn-logout');
+    if (logoutBtn) logoutBtn.onclick = doSignOut;
+    if ($('fpw-logout')) $('fpw-logout').onclick = doSignOut;
+  }
+
+  async function bootstrap() {
+    try {
+      const sess = await api('/api/lite/session');
+      if (sess && typeof sess === 'object') {
+        state.auth = sess;
+      }
+    } catch (_) {
+      state.auth = {
+        auth_enabled: false,
+        authenticated: true,
+        user: null,
+        capabilities: { recorder_enabled: true, read_only: false, force_headless: false, video_enabled: true, email_login: false, api_key_login: false },
+      };
+    }
+
+    if (state.auth.auth_enabled && !state.auth.authenticated) {
+      showAuthGate('');
+      return;
+    }
+
+    if (state.auth.auth_enabled && state.auth.authenticated && state.auth.user && state.auth.user.must_change_password) {
+      showForcePasswordGate('');
+      return;
+    }
+
+    hideAuthGate();
+    applyCapabilities();
+    if (!state.booted) {
+      state.booted = true;
+      parseHash();
+      connectGlobalSSE();
+      loadDoctor();
+      await loadProjects();
+    }
+  }
+
   // --- Boot ---
   function initEvents() {
     window.addEventListener('hashchange', () => { parseHash(); render(); });
@@ -2318,6 +2887,9 @@
     $('drawer-backdrop').onclick = closeDrawer;
     $('lightbox').onclick = () => { $('lightbox').style.display = 'none'; };
     document.addEventListener('keydown', (e) => {
+      if (state.auth && state.auth.auth_enabled && !state.auth.authenticated) {
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         state.cmdkOpen ? closeCmdK() : openCmdK();
@@ -2333,9 +2905,7 @@
   }
 
   initTheme();
+  initAuthEvents();
   initEvents();
-  parseHash();
-  connectGlobalSSE();
-  loadDoctor();
-  loadProjects();
+  bootstrap();
 })();

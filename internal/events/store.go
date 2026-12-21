@@ -16,6 +16,7 @@ import (
 type EventType string
 
 const (
+	RunQueued           EventType = "run_queued"
 	RunStarted          EventType = "run_started"
 	AnalysisStarted     EventType = "analysis_started"
 	AnalysisCompleted   EventType = "analysis_completed"

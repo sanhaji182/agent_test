@@ -62,7 +62,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	auth.SetTokenCookie(w, token)
+	auth.SetTokenCookieForRequest(w, r, token)
 
 	// Store role in session through the response
 	s.recordAudit(r, audit.ActionLogin, audit.ResourceSettings, "oidc", name+" ("+email+") login via SSO")

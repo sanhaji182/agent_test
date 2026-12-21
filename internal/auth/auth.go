@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,9 +22,11 @@ var ErrUnauthorized = errors.New("unauthorized")
 // Claims adalah payload JWT yang berisi info user
 
 type Claims struct {
-	UserID string `json:"user_id"`
-	Email  string `json:"email"`
-	Role   string `json:"role,omitempty"`
+	UserID             string `json:"user_id"`
+	Email              string `json:"email"`
+	Role               string `json:"role,omitempty"`
+	TokenVersion       int    `json:"tv,omitempty"`
+	MustChangePassword bool   `json:"mcp,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -39,10 +42,20 @@ func New(secret string) *Auth {
 
 // GenerateToken membuat JWT token baru untuk user (berlaku 24 jam)
 func (a *Auth) GenerateToken(userID, email, role string) (string, error) {
+	return a.GenerateTokenWithMeta(userID, email, role, 1, false)
+}
+
+// GenerateTokenWithMeta issues a signed JWT carrying token_version and must_change_password claims.
+func (a *Auth) GenerateTokenWithMeta(userID, email, role string, tokenVersion int, mustChangePassword bool) (string, error) {
+	if tokenVersion <= 0 {
+		tokenVersion = 1
+	}
 	claims := Claims{
-		UserID: userID,
-		Email:  email,
-		Role:   role,
+		UserID:             userID,
+		Email:              email,
+		Role:               role,
+		TokenVersion:       tokenVersion,
+		MustChangePassword: mustChangePassword,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(24 * time.Hour)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
@@ -125,8 +138,33 @@ func HashAPIKey(key string) string {
 // GenerateJWTSecret menghasilkan JWT secret acak untuk cookie auth
 func GenerateJWTSecret() string {
 	b := make([]byte, 32)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic("auth: crypto/rand failed: " + err.Error())
+	}
 	return hex.EncodeToString(b)
+}
+
+// ConstantTimeEqual membandingkan dua secret string secara constant-time (selalu false jika kosong).
+func ConstantTimeEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// IsSecureRequest mendeteksi apakah request masuk melalui HTTPS (langsung atau via reverse proxy).
+func IsSecureRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(proto, ','); idx >= 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+	return strings.EqualFold(proto, "https")
 }
 
 // CookieName adalah nama cookie yang digunakan untuk menyimpan JWT token dashboard
@@ -134,12 +172,17 @@ const CookieName = "gotest_token"
 
 // SetTokenCookie menyetel JWT token sebagai httpOnly cookie
 func SetTokenCookie(w http.ResponseWriter, token string) {
+	SetTokenCookieForRequest(w, nil, token)
+}
+
+// SetTokenCookieForRequest menyetel JWT token sebagai httpOnly cookie dengan flag Secure mengikuti skema request.
+func SetTokenCookieForRequest(w http.ResponseWriter, r *http.Request, token string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName,
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   false, // Set true in production behind TLS
+		Secure:   IsSecureRequest(r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   86400, // 24 hours
 	})
@@ -147,11 +190,18 @@ func SetTokenCookie(w http.ResponseWriter, token string) {
 
 // ClearTokenCookie menghapus cookie JWT
 func ClearTokenCookie(w http.ResponseWriter) {
+	ClearTokenCookieForRequest(w, nil)
+}
+
+// ClearTokenCookieForRequest menghapus cookie JWT dengan atribut konsisten terhadap request.
+func ClearTokenCookieForRequest(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   IsSecureRequest(r),
+		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})
 }

@@ -540,7 +540,8 @@
           return;
         }
         try {
-          const created = await ctx.api(`/api/lite/projects/${encodeURIComponent(ctx.state.currentProject.name)}/suites`, {
+          const pKey = ctx.projKey ? ctx.projKey(ctx.state.currentProject) : (ctx.state.currentProject.id || ctx.state.currentProject.name);
+          const created = await ctx.api(`/api/lite/projects/${encodeURIComponent(pKey)}/suites`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -556,7 +557,7 @@
           suiteState.dirty = false;
           renderModalOnly(root, ctx);
           ctx.showToast(`Suite "${created.name}" created`, 'success');
-          await ctx.selectProject(ctx.state.currentProject.name);
+          await ctx.selectProject(pKey);
           ctx.navigate(`#/suites/${encodeURIComponent(created.id)}`);
         } catch (err) {
           ctx.showToast(err.message, 'error');
@@ -591,7 +592,8 @@
       $('fm-backdrop').onclick = (e) => { if (e.target.id === 'fm-backdrop') close(); };
       $('sd-confirm').onclick = async () => {
         try {
-          await ctx.api(`/api/lite/projects/${encodeURIComponent(ctx.state.currentProject.name)}/suites/${encodeURIComponent(targetID)}`, {
+          const pKey = ctx.projKey ? ctx.projKey(ctx.state.currentProject) : (ctx.state.currentProject.id || ctx.state.currentProject.name);
+          await ctx.api(`/api/lite/projects/${encodeURIComponent(pKey)}/suites/${encodeURIComponent(targetID)}`, {
             method: 'DELETE',
           });
           suiteState.modal = null;
@@ -600,7 +602,7 @@
           suiteState.draft = null;
           renderModalOnly(root, ctx);
           ctx.showToast(`Suite "${targetID}" deleted`, 'success');
-          await ctx.selectProject(ctx.state.currentProject.name);
+          await ctx.selectProject(pKey);
           const next = (ctx.state.suites || [])[0];
           ctx.navigate(next ? `#/suites/${encodeURIComponent(next.id)}` : '#/suites');
         } catch (err) {
@@ -615,7 +617,8 @@
     if (!d || !ctx.state.currentProject) return false;
     const origId = suiteState.suiteId;
     try {
-      const saved = await ctx.api(`/api/lite/projects/${encodeURIComponent(ctx.state.currentProject.name)}/suites/${encodeURIComponent(origId)}`, {
+      const pKey = ctx.projKey ? ctx.projKey(ctx.state.currentProject) : (ctx.state.currentProject.id || ctx.state.currentProject.name);
+      const saved = await ctx.api(`/api/lite/projects/${encodeURIComponent(pKey)}/suites/${encodeURIComponent(origId)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(d),
@@ -626,10 +629,10 @@
       suiteState.dirty = false;
       ctx.showToast(`Suite "${saved.name}" saved`, 'success');
       if (saved.id !== origId) {
-        await ctx.selectProject(ctx.state.currentProject.name);
+        await ctx.selectProject(pKey);
         ctx.navigate(`#/suites/${encodeURIComponent(saved.id)}`);
       } else {
-        await ctx.selectProject(ctx.state.currentProject.name);
+        await ctx.selectProject(pKey);
       }
       return true;
     } catch (err) {

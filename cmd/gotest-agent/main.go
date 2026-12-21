@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,15 +22,19 @@ import (
 
 	"github.com/go-go-golems/gotest-agent/internal/agent"
 	"github.com/go-go-golems/gotest-agent/internal/api"
+	"github.com/go-go-golems/gotest-agent/internal/auth"
+	"github.com/go-go-golems/gotest-agent/internal/compare"
 	"github.com/go-go-golems/gotest-agent/internal/config"
 	"github.com/go-go-golems/gotest-agent/internal/db"
 	"github.com/go-go-golems/gotest-agent/internal/events"
+	"github.com/go-go-golems/gotest-agent/internal/junit"
 	mcpserver "github.com/go-go-golems/gotest-agent/internal/mcp"
 	"github.com/go-go-golems/gotest-agent/internal/report"
 	"github.com/go-go-golems/gotest-agent/internal/runstore"
 	"github.com/go-go-golems/gotest-agent/internal/spec"
 	"github.com/go-go-golems/gotest-agent/internal/webui"
 	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func main() {
@@ -60,6 +66,8 @@ func main() {
 		code = cmdUI(args)
 	case "serve":
 		code = cmdServe(args)
+	case "hash-password":
+		code = cmdHashPassword()
 	case "mcp":
 		code = cmdMCP(args)
 	case "-h", "--help", "help":
@@ -82,15 +90,36 @@ Usage:
 
 Commands:
   ui            Launch Modern Embedded QA Studio Web UI (0 Docker, <0.2s startup)
-  run           Run 1 scenario, 1 module, or full suite deterministically offline
+  run           Run 1 scenario, 1 module, or full suite deterministically offline (--suite, --junit, --compare-last)
   rerun         Rerun last run or only failed cases (--last-failed)
   record        Record manual browser actions in Chrome into a YAML spec
   list          List discovered projects and test cases
   auth login    Execute multi-step auth profile (--profile <name> or --all) and save StorageState
   doctor        Verify local Node.js, playwright-core, and Google Chrome readiness
-  setup-driver  Download Playwright driver only (~45MB, 0MB browser) for fresh hosts
-  serve         Start HTTP API + Embedded Studio server (--lite or Postgres mode)
-  mcp           Start MCP stdio server for IDE/AI agents`)
+  setup-driver   Download Playwright driver only (~45MB, 0MB browser) for fresh hosts
+  hash-password  Read a password from stdin and output a bcrypt hash for GOTEST_ADMIN_PASSWORD_HASH
+  serve          Start HTTP API + Embedded Studio server (--lite or Postgres mode)
+  mcp            Start MCP stdio server for IDE/AI agents`)
+}
+
+func cmdHashPassword() int {
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to read password from stdin: %v\n", err)
+		return 1
+	}
+	pw := strings.TrimRight(string(raw), "\r\n")
+	if len(pw) < 8 {
+		fmt.Fprintln(os.Stderr, "Error: password must be at least 8 characters")
+		return 1
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to hash password: %v\n", err)
+		return 1
+	}
+	fmt.Println(string(hash))
+	return 0
 }
 
 func cmdSetupDriver() int {
@@ -268,6 +297,8 @@ func cmdAuth(args []string) int {
 type runFlags struct {
 	specsDir        string
 	project         string
+	suite           string
+	suiteName       string
 	caseID          string
 	module          string
 	tag             string
@@ -283,6 +314,10 @@ type runFlags struct {
 	video           bool
 	trace           bool
 	reportPath      string
+	junitPath       string
+	appVersion      string
+	tester          string
+	compareLast     bool
 	artifactsDir    string
 	asJSON          bool
 	failFast        bool
@@ -294,6 +329,7 @@ func parseRunFlags(name string, args []string) (*runFlags, []string) {
 	rf := &runFlags{}
 	fs.StringVar(&rf.specsDir, "specs-dir", "./specs", "Root specs directory")
 	fs.StringVar(&rf.project, "project", "", "Project directory or name")
+	fs.StringVar(&rf.suite, "suite", "", "Run a named suite from project suites/*.yaml in exact order")
 	fs.StringVar(&rf.caseID, "case", "", "Specific case ID")
 	fs.StringVar(&rf.module, "module", "", "Filter by module")
 	fs.StringVar(&rf.tag, "tag", "", "Filter by tag")
@@ -309,6 +345,10 @@ func parseRunFlags(name string, args []string) (*runFlags, []string) {
 	fs.BoolVar(&rf.video, "video", false, "Record WebM video")
 	fs.BoolVar(&rf.trace, "trace", false, "Record Playwright trace.zip")
 	fs.StringVar(&rf.reportPath, "report", "", "Output path for self-contained UAT HTML report")
+	fs.StringVar(&rf.junitPath, "junit", "", "Output path for CI JUnit XML report")
+	fs.StringVar(&rf.appVersion, "app-version", "", "Application build/commit metadata for UAT report")
+	fs.StringVar(&rf.tester, "tester", "", "Tester name for UAT report")
+	fs.BoolVar(&rf.compareLast, "compare-last", false, "Compare this run with the latest prior run of the project")
 	fs.StringVar(&rf.artifactsDir, "artifacts", "./data/runs", "Run history & artifacts directory")
 	fs.BoolVar(&rf.asJSON, "json", false, "Output JSON result")
 	fs.BoolVar(&rf.failFast, "fail-fast", false, "Stop suite on first failing test case")
@@ -322,6 +362,7 @@ func cmdRun(args []string) int {
 
 	var proj *spec.ProjectConfig
 	var cases []*spec.TestCaseSpec
+	var allCases []*spec.TestCaseSpec
 	var err error
 
 	if len(pos) > 0 {
@@ -333,6 +374,9 @@ func cmdRun(args []string) int {
 				fmt.Fprintf(os.Stderr, "Error loading spec %s: %v\n", target, err)
 				return 2
 			}
+			if proj != nil && proj.Dir != "" {
+				allCases, _ = spec.DiscoverCases(proj.Dir)
+			}
 			cases = spec.FilterCases(cases, rf.caseID, rf.module, rf.tag, rf.testType)
 		} else {
 			proj, err = loadProjectFlex(rf.specsDir, target)
@@ -340,12 +384,11 @@ func cmdRun(args []string) int {
 				fmt.Fprintf(os.Stderr, "Error loading project %s: %v\n", target, err)
 				return 2
 			}
-			all, err := spec.DiscoverCases(proj.Dir)
+			allCases, err = spec.DiscoverCases(proj.Dir)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error discovering cases: %v\n", err)
 				return 2
 			}
-			cases = spec.FilterCases(all, rf.caseID, rf.module, rf.tag, rf.testType)
 		}
 	} else if rf.project != "" {
 		proj, err = loadProjectFlex(rf.specsDir, rf.project)
@@ -353,22 +396,46 @@ func cmdRun(args []string) int {
 			fmt.Fprintf(os.Stderr, "Error loading project %s: %v\n", rf.project, err)
 			return 2
 		}
-		all, err := spec.DiscoverCases(proj.Dir)
+		allCases, err = spec.DiscoverCases(proj.Dir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error discovering cases: %v\n", err)
 			return 2
 		}
-		cases = spec.FilterCases(all, rf.caseID, rf.module, rf.tag, rf.testType)
 	} else {
-		fmt.Fprintln(os.Stderr, "Usage: gotest-agent run [<spec-file-or-project>] [--project <dir>] [--case <id>] [--module <m>] [--uat]")
+		fmt.Fprintln(os.Stderr, "Usage: gotest-agent run [<spec-file-or-project>] [--project <dir>] [--suite <id>] [--case <id>] [--module <m>] [--uat]")
 		return 2
+	}
+
+	if rf.suite != "" {
+		if proj == nil || proj.Dir == "" {
+			fmt.Fprintln(os.Stderr, "--suite requires a project")
+			return 2
+		}
+		suites, sErr := spec.DiscoverSuites(proj.Dir)
+		if sErr != nil {
+			fmt.Fprintf(os.Stderr, "Error discovering suites: %v\n", sErr)
+			return 2
+		}
+		found := spec.FindSuiteByID(suites, rf.suite)
+		if found == nil {
+			fmt.Fprintf(os.Stderr, "Suite %q not found in project %q\n", rf.suite, proj.Name)
+			return 2
+		}
+		rf.suite = found.ID
+		rf.suiteName = found.Name
+		if found.FailFast {
+			rf.failFast = true
+		}
+		cases = spec.SelectCasesInOrder(allCases, found.CaseIDs)
+	} else if len(cases) == 0 && len(allCases) > 0 {
+		cases = spec.FilterCases(allCases, rf.caseID, rf.module, rf.tag, rf.testType)
 	}
 
 	if len(cases) == 0 {
 		fmt.Fprintln(os.Stderr, "No matching test cases found.")
 		return 2
 	}
-	return executeCLISuite(proj, cases, rf)
+	return executeCLISuite(proj, cases, allCases, rf)
 }
 
 func cmdRerun(args []string) int {
@@ -443,16 +510,7 @@ func cmdRerun(args []string) int {
 		return 2
 	}
 
-	want := make(map[string]bool, len(targetIDs))
-	for _, id := range targetIDs {
-		want[id] = true
-	}
-	var selected []*spec.TestCaseSpec
-	for _, c := range all {
-		if want[c.ID] {
-			selected = append(selected, c)
-		}
-	}
+	selected := spec.SelectCasesInOrder(all, targetIDs)
 	if len(selected) == 0 {
 		fmt.Fprintln(os.Stderr, "Matching cases no longer exist on disk.")
 		return 2
@@ -474,15 +532,21 @@ func cmdRerun(args []string) int {
 	if rf.baseURL == "" {
 		rf.baseURL = prev.BaseURL
 	}
-	return executeCLISuite(proj, selected, rf)
+	return executeCLISuite(proj, selected, all, rf)
 }
 
-func executeCLISuite(proj *spec.ProjectConfig, cases []*spec.TestCaseSpec, rf *runFlags) int {
+func executeCLISuite(proj *spec.ProjectConfig, cases, allCases []*spec.TestCaseSpec, rf *runFlags) int {
 	rs, err := runstore.New(rf.artifactsDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed initializing runstore: %v\n", err)
 		return 2
 	}
+
+	var prevRun *runstore.RunRecord
+	if rf.compareLast {
+		prevRun, _ = rs.Latest(proj.Name)
+	}
+
 	runID := uuid.New().String()
 	artDir, err := rs.ArtifactsDir(runID)
 	if err != nil {
@@ -495,15 +559,9 @@ func executeCLISuite(proj *spec.ProjectConfig, cases []*spec.TestCaseSpec, rf *r
 		targetBase = rf.baseURL
 	}
 
-	var uiCases, apiCases []*spec.TestCaseSpec
 	caseIDs := make([]string, 0, len(cases))
 	for _, c := range cases {
 		caseIDs = append(caseIDs, c.ID)
-		if strings.EqualFold(c.Type, "api") {
-			apiCases = append(apiCases, c)
-		} else {
-			uiCases = append(uiCases, c)
-		}
 	}
 
 	stepHandler := func(evt agent.StepEvent) {
@@ -539,15 +597,15 @@ func executeCLISuite(proj *spec.ProjectConfig, cases []*spec.TestCaseSpec, rf *r
 		return "continue"
 	}
 
-	combined := &agent.RunResult{Failures: []agent.Failure{}}
 	ctx := context.Background()
-
-	if len(uiCases) > 0 {
-		pwRunner := agent.NewNativePlaywrightRunner(agent.PlaywrightOptions{
+	combined, err := agent.ExecuteUnifiedSuite(ctx, proj, cases, agent.UnifiedSuiteOptions{
+		AllCases: allCases,
+		Playwright: agent.PlaywrightOptions{
 			Headless:        !rf.headed && !rf.uat,
 			SlowMoMs:        rf.slowMo,
 			ChromePath:      rf.chromePath,
 			ArtifactsDir:    artDir,
+			ScreenshotMode:  "evidence",
 			RecordVideo:     rf.video,
 			RecordTrace:     rf.trace,
 			UATMode:         rf.uat,
@@ -561,28 +619,12 @@ func executeCLISuite(proj *spec.ProjectConfig, cases []*spec.TestCaseSpec, rf *r
 			DisableLogCheck: rf.noLogCheck,
 			StepPromptFn:    promptFn,
 			OnStepEvent:     stepHandler,
-		})
-		res, err := pwRunner.RunSpecSuite(ctx, proj, uiCases)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "UI runner error: %v\n", err)
-			return 1
-		}
-		mergeCLIResult(combined, res)
-	}
-
-	if len(apiCases) > 0 && !(rf.failFast && combined.Failed > 0) {
-		apiRunner := agent.NewNativeAPIRunner(agent.APIOptions{
-			BaseURLOverride: rf.baseURL,
-			DisableLogCheck: rf.noLogCheck,
-			FailFast:        rf.failFast,
-			OnStepEvent:     stepHandler,
-		})
-		res, err := apiRunner.RunSpecSuite(ctx, proj, apiCases)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "API runner error: %v\n", err)
-			return 1
-		}
-		mergeCLIResult(combined, res)
+		},
+		OnAPIStepEvent: stepHandler,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Suite runner error: %v\n", err)
+		return 1
 	}
 
 	state := agent.StateDone
@@ -598,6 +640,14 @@ func executeCLISuite(proj *spec.ProjectConfig, cases []*spec.TestCaseSpec, rf *r
 		mode = "headed"
 	}
 
+	testRunObj := &agent.TestRun{
+		ID:          runID,
+		ProjectPath: targetBase,
+		Mode:        mode,
+		State:       state,
+		RunResult:   combined,
+	}
+
 	// Write self-contained UAT HTML report
 	rd, _ := rs.RunDir(runID)
 	repOut := rf.reportPath
@@ -607,18 +657,25 @@ func executeCLISuite(proj *spec.ProjectConfig, cases []*spec.TestCaseSpec, rf *r
 	if repOut != "" {
 		_ = os.MkdirAll(filepath.Dir(repOut), 0755)
 		if f, err := os.Create(repOut); err == nil {
-			_ = report.GenerateUATReport(f, &agent.TestRun{
-				ID:          runID,
-				ProjectPath: targetBase,
-				Mode:        mode,
-				State:       state,
-				RunResult:   combined,
-			}, report.UATReportMeta{
+			_ = report.GenerateUATReport(f, testRunObj, report.UATReportMeta{
 				ProjectName: proj.Name,
+				SuiteName:   rf.suiteName,
+				Environment: detectEnvironmentLabel(targetBase),
 				Mode:        strings.ToUpper(mode),
+				AppVersion:  rf.appVersion,
+				Tester:      rf.tester,
 			})
 			_ = f.Close()
 			combined.ReportPath = repOut
+		}
+	}
+
+	if rf.junitPath != "" {
+		if xmlBytes, jErr := junit.GenerateXML(testRunObj); jErr == nil {
+			_ = os.MkdirAll(filepath.Dir(rf.junitPath), 0755)
+			if wErr := os.WriteFile(rf.junitPath, xmlBytes, 0644); wErr != nil {
+				fmt.Fprintf(os.Stderr, "Failed writing JUnit XML %s: %v\n", rf.junitPath, wErr)
+			}
 		}
 	}
 
@@ -627,6 +684,10 @@ func executeCLISuite(proj *spec.ProjectConfig, cases []*spec.TestCaseSpec, rf *r
 		ProjectName:  proj.Name,
 		ProjectDir:   proj.Dir,
 		BaseURL:      targetBase,
+		SuiteID:      rf.suite,
+		SuiteName:    rf.suiteName,
+		AppVersion:   rf.appVersion,
+		Tester:       rf.tester,
 		Module:       rf.module,
 		Tag:          rf.tag,
 		CaseIDs:      caseIDs,
@@ -641,12 +702,21 @@ func executeCLISuite(proj *spec.ProjectConfig, cases []*spec.TestCaseSpec, rf *r
 		FinishedAt:   &now,
 	})
 
+	var diff *compare.Result
+	if rf.compareLast && prevRun != nil {
+		diff = compare.Compare(prevRun.ToTestRun(), testRunObj)
+	}
+
 	if rf.asJSON {
-		b, _ := json.MarshalIndent(map[string]any{
+		payload := map[string]any{
 			"run_id": runID,
 			"state":  state,
 			"result": combined,
-		}, "", "  ")
+		}
+		if diff != nil {
+			payload["comparison"] = diff
+		}
+		b, _ := json.MarshalIndent(payload, "", "  ")
 		fmt.Println(string(b))
 	} else {
 		fmt.Printf("\n=== Summary (%s) ===\n", runID)
@@ -657,6 +727,23 @@ func executeCLISuite(proj *spec.ProjectConfig, cases []*spec.TestCaseSpec, rf *r
 		}
 		if repOut != "" {
 			fmt.Printf("UAT HTML Report: %s\n", repOut)
+		}
+		if rf.junitPath != "" {
+			fmt.Printf("JUnit XML: %s\n", rf.junitPath)
+		}
+		if diff != nil {
+			fmt.Printf("\n=== Compare vs Previous (%s) ===\n", diff.RunA[:minInt(8, len(diff.RunA))])
+			fmt.Printf("Summary: %s (Passed %+d | Failed %+d | Duration %+dms)\n",
+				diff.Summary, diff.PassedDelta, diff.FailedDelta, diff.DurationDeltaMs)
+			if len(diff.NewFailures) > 0 {
+				fmt.Printf("  New Failures: %s\n", strings.Join(diff.NewFailures, ", "))
+			}
+			if len(diff.Recovered) > 0 {
+				fmt.Printf("  Recovered: %s\n", strings.Join(diff.Recovered, ", "))
+			}
+			if len(diff.Slowdowns) > 0 {
+				fmt.Printf("  Slowdowns: %s\n", strings.Join(diff.Slowdowns, ", "))
+			}
 		}
 	}
 
@@ -673,6 +760,7 @@ func cmdRecord(args []string) int {
 	caseName := fs.String("name", "Recorded UAT Flow", "Test case name")
 	module := fs.String("module", "uat", "Module name")
 	chromePath := fs.String("chrome-path", "", "Explicit Chrome executable path")
+	recordPasswords := fs.Bool("record-passwords", false, "Record literal password values into YAML (local/sandbox only)")
 	_ = fs.Parse(args)
 
 	pos := fs.Args()
@@ -687,11 +775,12 @@ func cmdRecord(args []string) int {
 
 	fmt.Printf("Opening Chrome at %s...\nPerform your actions, then close Chrome (or press Ctrl+C) to save YAML.\n", targetURL)
 	sess, err := agent.StartRecorder(ctx, agent.RecordOptions{
-		TargetURL:  targetURL,
-		CaseID:     *caseID,
-		CaseName:   *caseName,
-		Module:     *module,
-		ChromePath: *chromePath,
+		TargetURL:       targetURL,
+		CaseID:          *caseID,
+		CaseName:        *caseName,
+		Module:          *module,
+		ChromePath:      *chromePath,
+		RecordPasswords: *recordPasswords,
 		OnStep: func(s spec.Step, count int) {
 			fmt.Printf("  [%d] %s %s %s\n", count, s.Action, s.Selector, s.URL)
 		},
@@ -708,6 +797,15 @@ func cmdRecord(args []string) int {
 	}
 
 	steps := sess.Steps()
+	var savedVaultKeys []string
+	if *recordPasswords {
+		vaultDir := findNearestProjectRoot(filepath.Dir(*outPath))
+		var vErr error
+		steps, savedVaultKeys, _, vErr = spec.VaultPasswordSteps(vaultDir, *caseID, steps)
+		if vErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: password auto-vault failed (%v); storing recorded steps as-is\n", vErr)
+		}
+	}
 	yamlBytes, err := agent.BuildRecordedCaseYAML(*caseID, *caseName, *module, steps)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Build YAML failed: %v\n", err)
@@ -721,30 +819,138 @@ func cmdRecord(args []string) int {
 		return 1
 	}
 	fmt.Printf("Saved %d recorded steps to %s\n", len(steps), *outPath)
+	if len(savedVaultKeys) > 0 {
+		fmt.Printf("Auto-vaulted password secret(s) to .env.local (gitignored): %s\n", strings.Join(savedVaultKeys, ", "))
+	}
 	return 0
 }
 
+func validateServerAuth(cfg *config.Config, bindHost string) error {
+	if cfg.MultiUser && !cfg.DatabaseURLExplicit {
+		return fmt.Errorf("DATABASE_URL is required when GOTEST_MULTI_USER=true")
+	}
+	needsAuth := !cfg.MultiUser && (strings.EqualFold(cfg.AppEnv, "production") ||
+		cfg.AuthRequired ||
+		(!config.IsLoopbackHost(bindHost) && !cfg.AllowInsecureNoAuth))
+	if needsAuth && !cfg.HasAuthCredentials() {
+		return fmt.Errorf("authentication is required when APP_ENV=production, GOTEST_AUTH_REQUIRED=true, or binding non-loopback host %q; set GOTEST_ADMIN_PASSWORD_HASH (or GOTEST_ADMIN_PASSWORD) or API_KEY (or set GOTEST_ALLOW_INSECURE_NO_AUTH=true only on trusted private networks)", bindHost)
+	}
+	if cfg.AdminPassword != "" && len(cfg.AdminPassword) < 8 {
+		return fmt.Errorf("GOTEST_ADMIN_PASSWORD must be at least 8 characters")
+	}
+	if hash := strings.TrimSpace(cfg.AdminPasswordHash); hash != "" {
+		if _, err := bcrypt.Cost([]byte(hash)); err != nil {
+			return fmt.Errorf("GOTEST_ADMIN_PASSWORD_HASH is not a valid bcrypt hash (if using Docker Compose, escape $ as $$): %w", err)
+		}
+	}
+	if cfg.HasAuthCredentials() && strings.TrimSpace(cfg.JWTSecret) == "" && strings.EqualFold(cfg.AppEnv, "production") {
+		slog.Warn("JWT_SECRET is not set; browser login sessions will reset on restart")
+	}
+	return nil
+}
+
+func listenWithGracefulShutdown(addr string, handler http.Handler, onShutdown func()) error {
+	hs := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      0, // Preserve long-lived SSE streams
+		IdleTimeout:       120 * time.Second,
+	}
+	idleClosed := make(chan struct{})
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		<-sigCh
+		if onShutdown != nil {
+			onShutdown()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := hs.Shutdown(ctx); err != nil {
+			_ = hs.Close()
+		}
+		close(idleClosed)
+	}()
+
+	err := hs.ListenAndServe()
+	if err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	<-idleClosed
+	return nil
+}
+
 func cmdUI(args []string) int {
+	cfg := config.Load()
+
 	fs := flag.NewFlagSet("ui", flag.ExitOnError)
+	host := fs.String("host", cfg.BindHost, "Host/IP to bind (default 127.0.0.1)")
 	port := fs.String("port", "8090", "Port for Embedded QA Studio Web UI")
-	specsDir := fs.String("specs-dir", "./specs", "Root specs directory")
-	artifactsDir := fs.String("artifacts", "./data/runs", "Run history & artifacts directory")
+	specsDir := fs.String("specs-dir", cfg.SpecsDir, "Root specs directory")
+	artifactsDir := fs.String("artifacts", cfg.ArtifactsDir, "Run history & artifacts directory")
 	noOpen := fs.Bool("no-open", false, "Do not auto-open browser")
 	_ = fs.Parse(args)
+
+	if cfg.MultiUser {
+		fmt.Fprintln(os.Stderr, "Multi-user mode requires PostgreSQL; run: gotest-agent serve --lite (with DATABASE_URL set)")
+		return 1
+	}
+	if err := validateServerAuth(cfg, *host); err != nil {
+		fmt.Fprintf(os.Stderr, "Startup blocked: %v\n", err)
+		return 1
+	}
 
 	rs, err := runstore.New(*artifactsDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Runstore error: %v\n", err)
 		return 1
 	}
-	h, err := webui.NewHandler(*specsDir, rs, events.NewStore())
+	var jwtAuth *auth.Auth
+	if strings.TrimSpace(cfg.JWTSecret) != "" {
+		jwtAuth = auth.New(cfg.JWTSecret)
+	}
+	var runTimeout time.Duration
+	if cfg.RunTimeoutSeconds > 0 {
+		runTimeout = time.Duration(cfg.RunTimeoutSeconds) * time.Second
+	}
+	h, err := webui.NewHandlerWithOptions(*specsDir, rs, events.NewStore(), webui.Options{
+		APIKey:              cfg.APIKey,
+		JWTAuth:             jwtAuth,
+		AdminEmail:          cfg.AdminEmail,
+		AdminPassword:       cfg.AdminPassword,
+		AdminPasswordHash:   cfg.AdminPasswordHash,
+		ChromePath:          cfg.ChromePath,
+		LockChromePath:      true,
+		SandboxFiles:        true,
+		DisableRecorder:     cfg.DisableRecorder,
+		ForceHeadless:       cfg.ForceHeadless,
+		ReadOnly:            cfg.ReadOnly,
+		DisableLogCheck:     cfg.DisableLogCheck,
+		GlobalDenyHosts:     config.SplitCSV(cfg.GlobalDenyHosts),
+		GlobalAllowedHosts:  config.SplitCSV(cfg.GlobalAllowedHosts),
+		LogCheckAllowedDirs: config.SplitCSV(cfg.LogCheckDirs),
+		MaxConcurrentRuns:   cfg.MaxConcurrentRuns,
+		MaxRunsPerProject:   cfg.MaxRunsPerProject,
+		MaxArtifactsMB:      cfg.MaxArtifactsMB,
+		RunRetentionDays:    cfg.RunRetentionDays,
+		DisableVideo:        cfg.DisableVideo,
+		MaxQueuedRuns:       cfg.MaxQueuedRuns,
+		RunTimeout:          runTimeout,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "WebUI error: %v\n", err)
 		return 1
 	}
 
-	url := "http://127.0.0.1:" + *port
-	fmt.Printf("GoTest Agent Studio (Lite UI) listening on %s (specs: %s)\n", url, *specsDir)
+	addr := net.JoinHostPort(*host, *port)
+	displayHost := *host
+	if displayHost == "" || displayHost == "0.0.0.0" || displayHost == "::" {
+		displayHost = "127.0.0.1"
+	}
+	url := "http://" + net.JoinHostPort(displayHost, *port)
+	fmt.Printf("GoTest Agent Studio (Lite UI) listening on http://%s (specs: %s, auth=%v)\n", addr, *specsDir, cfg.HasAuthCredentials())
 	if !*noOpen {
 		go func() {
 			time.Sleep(250 * time.Millisecond)
@@ -752,7 +958,7 @@ func cmdUI(args []string) int {
 		}()
 	}
 
-	if err := http.ListenAndServe(":"+*port, h); err != nil {
+	if err := listenWithGracefulShutdown(addr, h, h.Shutdown); err != nil {
 		fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
 		return 1
 	}
@@ -760,17 +966,20 @@ func cmdUI(args []string) int {
 }
 
 func cmdServe(args []string) int {
+	cfg := config.Load()
+
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	lite := fs.Bool("lite", true, "Run in Lite mode (in-memory + file-backed runstore, 0 Postgres required)")
+	host := fs.String("host", cfg.BindHost, "Host/IP to bind (default 127.0.0.1)")
 	port := fs.String("port", "", "Port override")
 	specsDir := fs.String("specs-dir", "", "Specs directory override")
 	artifactsDir := fs.String("artifacts", "", "Artifacts directory override")
 	_ = fs.Parse(args)
 
-	cfg := config.Load()
 	if *lite {
 		cfg.Mode = "lite"
 	}
+	cfg.BindHost = *host
 	if *port != "" {
 		cfg.AppPort = *port
 	}
@@ -781,20 +990,43 @@ func cmdServe(args []string) int {
 		cfg.ArtifactsDir = *artifactsDir
 	}
 
+	if err := validateServerAuth(cfg, cfg.BindHost); err != nil {
+		slog.Error("startup blocked", "error", err)
+		return 1
+	}
+
 	var store db.RunStore = db.NewMemoryStore()
 	var settingsStore *db.SettingsStore
-	if cfg.Mode != "lite" && cfg.DatabaseURL != "" {
-		if pgStore, err := db.NewStore(context.Background(), cfg.DatabaseURL); err == nil {
+	if cfg.MultiUser || (cfg.Mode != "lite" && cfg.DatabaseURLExplicit) {
+		pgStore, err := db.NewStore(context.Background(), cfg.DatabaseURL)
+		if err != nil {
+			if cfg.MultiUser {
+				slog.Error("failed to connect to PostgreSQL in multi-user mode", "error", err)
+				return 1
+			}
+			slog.Warn("db not available, using in-memory store", "error", err)
+		} else {
 			defer pgStore.Close()
-			_ = db.RunMigrations(context.Background(), cfg.DatabaseURL)
+			if mErr := db.Migrate(context.Background(), pgStore.Pool()); mErr != nil {
+				if cfg.MultiUser {
+					slog.Error("database migration failed in multi-user mode", "error", mErr)
+					return 1
+				}
+				slog.Warn("migrations failed", "error", mErr)
+			}
 			store = pgStore
 			settingsStore = db.NewSettingsStore(pgStore.Pool())
 		}
 	}
 
 	srv := api.NewServer(cfg, store, settingsStore)
-	fmt.Printf("GoTest Agent server listening on :%s (mode=%s)\n", cfg.AppPort, cfg.Mode)
-	if err := http.ListenAndServe(":"+cfg.AppPort, srv); err != nil {
+	if cfg.MultiUser && srv.UserCount() == 0 {
+		slog.Error("multi-user mode requires at least 1 admin user; set GOTEST_ADMIN_PASSWORD_HASH (or GOTEST_ADMIN_PASSWORD) on initial bootstrap")
+		return 1
+	}
+	addr := net.JoinHostPort(cfg.BindHost, cfg.AppPort)
+	fmt.Printf("GoTest Agent server listening on http://%s (mode=%s, auth=%v)\n", addr, cfg.Mode, cfg.HasAuthCredentials())
+	if err := listenWithGracefulShutdown(addr, srv, srv.Shutdown); err != nil {
 		slog.Error("serve failed", "error", err)
 		return 1
 	}
@@ -850,25 +1082,42 @@ func loadProjectFlex(specsDir, dirOrName string) (*spec.ProjectConfig, error) {
 	return spec.LoadProject(dirOrName)
 }
 
-func mergeCLIResult(dst, src *agent.RunResult) {
-	if src == nil {
-		return
+func findNearestProjectRoot(startDir string) string {
+	dir, err := filepath.Abs(startDir)
+	if err != nil || dir == "" {
+		return startDir
 	}
-	dst.Passed += src.Passed
-	dst.Failed += src.Failed
-	dst.Total += src.Total
-	dst.DurationMs += src.DurationMs
-	dst.Failures = append(dst.Failures, src.Failures...)
-	dst.Cases = append(dst.Cases, src.Cases...)
-	dst.GuardViolations = append(dst.GuardViolations, src.GuardViolations...)
-	dst.APILogs = append(dst.APILogs, src.APILogs...)
-	dst.Screenshots = append(dst.Screenshots, src.Screenshots...)
-	if dst.VideoPath == "" {
-		dst.VideoPath = src.VideoPath
+	for i := 0; i < 4; i++ {
+		for _, cfg := range []string{"project.yaml", "project.yml", "project.json"} {
+			if info, err := os.Stat(filepath.Join(dir, cfg)); err == nil && !info.IsDir() {
+				return dir
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
 	}
-	if dst.TracePath == "" {
-		dst.TracePath = src.TracePath
+	return startDir
+}
+
+func detectEnvironmentLabel(baseURL string) string {
+	low := strings.ToLower(baseURL)
+	if strings.Contains(low, "localhost") || strings.Contains(low, "127.0.0.1") {
+		return "local"
 	}
+	if strings.Contains(low, "staging") || strings.Contains(low, "uat") {
+		return "staging"
+	}
+	return "remote"
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func openBrowser(url string) {

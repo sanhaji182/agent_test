@@ -66,6 +66,7 @@
     modal: null, // null | 'picker' | 'create' | 'delete'
     insertIdx: 0,
     recActive: false,
+    recStopping: false,
     recSessionId: '',
     recInsertIdx: 0,
     recSteps: [],
@@ -497,6 +498,8 @@
     }
     if ($El(host, '#flow-rec-finish')) {
       $El(host, '#flow-rec-finish').onclick = async () => {
+        if (!flowState.recSessionId || flowState.recStopping) return;
+        flowState.recStopping = true;
         stopRecordPolling();
         try {
           const res = await ctx.api('/api/lite/record/stop', {
@@ -506,6 +509,7 @@
           });
           const captured = Array.isArray(res.steps) ? res.steps : [];
           flowState.recActive = false;
+          flowState.recStopping = false;
           flowState.recSessionId = '';
           flowState.recSteps = [];
           if (captured.length > 0 && flowState.draft && flowState.draft.type === 'ui') {
@@ -513,13 +517,17 @@
             flowState.draft.steps.splice(at, 0, ...captured);
             flowState.selected = at;
             markDirty(root, ctx);
-            ctx.showToast(`${captured.length} steps inserted into flow`, 'success');
+            const vaultNote = (res.vaulted_keys && res.vaulted_keys.length)
+              ? ` (${res.vaulted_keys.length} secret vaulted to .env.local)`
+              : '';
+            ctx.showToast(`${captured.length} steps inserted into flow${vaultNote}`, 'success');
           } else {
             ctx.showToast('No new steps captured', 'error');
           }
           renderCanvasOnly(root, ctx);
           renderInspectorOnly(root, ctx);
         } catch (err) {
+          flowState.recStopping = false;
           ctx.showToast(err.message, 'error');
         }
       };
@@ -690,10 +698,25 @@
           <textarea id="fi-case-expected" class="input" rows="3" style="resize:vertical;">${esc(draft.expected_result || '')}</textarea>
           <span class="flow-hint">Describe what success looks like for the QA team.</span>
         </div>
-        <div class="flow-field">
-          <label class="flow-label">Tags (comma-separated)</label>
-          <input id="fi-case-tags" class="input" value="${esc((draft.tags || []).join(', '))}" placeholder="e.g. uat, e2e, regression" />
+        <div class="grid-2" style="gap:10px;">
+          <div class="flow-field">
+            <label class="flow-label">Requirement ID (UAT Traceability)</label>
+            <input id="fi-case-reqid" class="input font-mono" value="${esc(draft.requirement_id || '')}" placeholder="e.g. REQ-EP-04" />
+          </div>
+          <div class="flow-field">
+            <label class="flow-label">Tags (comma-separated)</label>
+            <input id="fi-case-tags" class="input" value="${esc((draft.tags || []).join(', '))}" placeholder="e.g. uat, e2e, regression" />
+          </div>
         </div>
+        <div class="flow-field">
+          <label class="flow-label">Acceptance Criteria (QC Sign-Off)</label>
+          <textarea id="fi-case-ac" class="input" rows="2" style="resize:vertical;" placeholder="e.g. Nominal sesuai DPA dan status berubah ke Pokja">${esc(draft.acceptance_criteria || '')}</textarea>
+        </div>
+        ${(draft.dataset && draft.dataset.length > 0) || draft.dataset_file ? `
+          <div style="padding:7px 10px;border-radius:var(--radius-sm);background:var(--cyan-bg);border:1px solid var(--cyan-border);font-size:11.5px;color:var(--cyan);">
+            Data-Driven Configured: ${draft.dataset && draft.dataset.length ? `${draft.dataset.length} inline row(s)` : ''}${draft.dataset_file ? ` ${draft.dataset_file}` : ''}
+          </div>
+        ` : ''}
 
         <details class="flow-details">
           <summary>Advanced Developer Options</summary>
@@ -723,6 +746,8 @@
     bind('fi-case-name', (el) => { draft.name = el.value; });
     bind('fi-case-module', (el) => { draft.module = el.value.trim(); });
     bind('fi-case-expected', (el) => { draft.expected_result = el.value; });
+    bind('fi-case-reqid', (el) => { draft.requirement_id = el.value.trim(); });
+    bind('fi-case-ac', (el) => { draft.acceptance_criteria = el.value; });
     bind('fi-case-tags', (el) => { draft.tags = el.value.split(',').map((s) => s.trim()).filter(Boolean); });
     bind('fi-case-id', (el) => { draft.id = el.value.trim(); });
     if ($('fi-case-auth')) {
@@ -1260,6 +1285,16 @@
                       <input id="fm-rec-url" class="input" style="padding:6px 9px;font-size:12px;" value="${esc(recCtx.url)}" placeholder="/" />
                     </div>
                   </div>
+                  <div style="margin-top:8px;">
+                    <label class="switch-label" style="font-size:11.5px;color:var(--text-secondary);">
+                      <input type="checkbox" class="switch-input" id="fm-rec-passwords" />
+                      <span class="switch"></span>
+                      <span>Record &amp; auto-vault password (.env.local)</span>
+                    </label>
+                    <div id="fm-rec-pass-warn" class="hidden" style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);color:var(--amber);font-size:11px;">
+                      Password otomatis disimpan ke <code>.env.local</code> (gitignored) dan YAML hanya menulis placeholder <code>\${REC_PASS_...}</code>.
+                    </div>
+                  </div>
                 </div>
                 ${PICKER_GROUPS.map((grp) => `
                   <div class="flow-picker-group-title">${esc(grp.title)}</div>
@@ -1326,6 +1361,11 @@
           if ($('fm-rec-url') && nextURL) $('fm-rec-url').value = nextURL;
         };
       }
+      if ($('fm-rec-passwords')) {
+        $('fm-rec-passwords').onchange = (e) => {
+          if ($('fm-rec-pass-warn')) $('fm-rec-pass-warn').classList.toggle('hidden', !e.target.checked);
+        };
+      }
 
       if ($('fm-rec-start')) {
         $('fm-rec-start').onclick = async () => {
@@ -1338,28 +1378,65 @@
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                project: ctx.state.currentProject.name,
+                project: (ctx.projKey ? ctx.projKey(ctx.state.currentProject) : (ctx.state.currentProject.id || ctx.state.currentProject.name)),
                 url: pickedURL || recCtx.url,
                 auth_profile: pickedRole,
                 insert_only: true,
                 skip_initial_goto: true,
                 case_id: draft.id,
                 module: draft.module || 'uat',
+                record_passwords: !!($('fm-rec-passwords') && $('fm-rec-passwords').checked),
               }),
             });
             flowState.modal = null;
             flowState.recActive = true;
+            flowState.recStopping = false;
             flowState.recSessionId = res.session_id;
             flowState.recInsertIdx = flowState.insertIdx;
             flowState.recSteps = [];
             stopRecordPolling();
             flowState.recPollTimer = setInterval(async () => {
-              if (!flowState.recSessionId) return;
+              if (!flowState.recSessionId || flowState.recStopping) return;
               const st = await ctx.api(`/api/lite/record/status/${encodeURIComponent(flowState.recSessionId)}`).catch(() => null);
-              if (st && Array.isArray(st.steps)) {
+              if (!st) return;
+              if (Array.isArray(st.steps)) {
                 flowState.recSteps = st.steps;
-                renderCanvasOnly(root, ctx);
               }
+              if (st.active === false) {
+                flowState.recStopping = true;
+                stopRecordPolling();
+                try {
+                  const stopRes = await ctx.api('/api/lite/record/stop', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ session_id: flowState.recSessionId }),
+                  });
+                  const captured = Array.isArray(stopRes.steps) ? stopRes.steps : [];
+                  flowState.recActive = false;
+                  flowState.recStopping = false;
+                  flowState.recSessionId = '';
+                  flowState.recSteps = [];
+                  if (captured.length > 0 && flowState.draft && flowState.draft.type === 'ui') {
+                    const at = Math.max(0, Math.min(flowState.recInsertIdx, flowState.draft.steps.length));
+                    flowState.draft.steps.splice(at, 0, ...captured);
+                    flowState.selected = at;
+                    markDirty(root, ctx);
+                    const vaultNote = (stopRes.vaulted_keys && stopRes.vaulted_keys.length)
+                      ? ` (${stopRes.vaulted_keys.length} secret vaulted to .env.local)`
+                      : '';
+                    ctx.showToast(`${captured.length} steps inserted into flow${vaultNote}`, 'success');
+                  } else {
+                    ctx.showToast('No new steps captured', 'error');
+                  }
+                  renderCanvasOnly(root, ctx);
+                  renderInspectorOnly(root, ctx);
+                } catch (err) {
+                  flowState.recStopping = false;
+                  ctx.showToast(err.message, 'error');
+                }
+                return;
+              }
+              renderCanvasOnly(root, ctx);
             }, 900);
             renderModalOnly(root, ctx);
             renderCanvasOnly(root, ctx);
@@ -1478,7 +1555,8 @@
           ];
         }
         try {
-          const created = await ctx.api(`/api/lite/projects/${encodeURIComponent(ctx.state.currentProject.name)}/cases`, {
+          const pKey = ctx.projKey ? ctx.projKey(ctx.state.currentProject) : (ctx.state.currentProject.id || ctx.state.currentProject.name);
+          const created = await ctx.api(`/api/lite/projects/${encodeURIComponent(pKey)}/cases`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ case: payloadCase }),
@@ -1486,7 +1564,7 @@
           flowState.modal = null;
           flowState.dirty = false;
           ctx.showToast(`Flow "${created.name}" created`, 'success');
-          await ctx.selectProject(ctx.state.currentProject.name);
+          await ctx.selectProject(pKey);
           ctx.navigate(`#/flow/${encodeURIComponent(created.id)}`);
         } catch (err) {
           ctx.showToast(err.message, 'error');
@@ -1522,7 +1600,8 @@
       $('fm-backdrop').onclick = (e) => { if (e.target.id === 'fm-backdrop') close(); };
       $('fd-confirm').onclick = async () => {
         try {
-          await ctx.api(`/api/lite/projects/${encodeURIComponent(ctx.state.currentProject.name)}/cases/${encodeURIComponent(targetID)}`, {
+          const pKey = ctx.projKey ? ctx.projKey(ctx.state.currentProject) : (ctx.state.currentProject.id || ctx.state.currentProject.name);
+          await ctx.api(`/api/lite/projects/${encodeURIComponent(pKey)}/cases/${encodeURIComponent(targetID)}`, {
             method: 'DELETE',
           });
           flowState.modal = null;
@@ -1530,7 +1609,7 @@
           flowState.caseId = '';
           renderModalOnly(root, ctx);
           ctx.showToast(`Scenario "${targetID}" deleted`, 'success');
-          await ctx.selectProject(ctx.state.currentProject.name);
+          await ctx.selectProject(pKey);
           const next = ctx.state.cases[0];
           ctx.navigate(next ? `#/flow/${encodeURIComponent(next.id)}` : '#/flow');
         } catch (err) {
@@ -1545,7 +1624,8 @@
     if (!d || !ctx.state.currentProject) return false;
     const origId = flowState.caseId;
     try {
-      const saved = await ctx.api(`/api/lite/projects/${encodeURIComponent(ctx.state.currentProject.name)}/cases/${encodeURIComponent(origId)}`, {
+      const pKey = ctx.projKey ? ctx.projKey(ctx.state.currentProject) : (ctx.state.currentProject.id || ctx.state.currentProject.name);
+      const saved = await ctx.api(`/api/lite/projects/${encodeURIComponent(pKey)}/cases/${encodeURIComponent(origId)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(d),
@@ -1556,10 +1636,10 @@
       flowState.dirty = false;
       ctx.showToast(`Flow "${saved.name}" saved to YAML`, 'success');
       if (saved.id !== origId) {
-        await ctx.selectProject(ctx.state.currentProject.name);
+        await ctx.selectProject(pKey);
         ctx.navigate(`#/flow/${encodeURIComponent(saved.id)}`);
       } else {
-        await ctx.selectProject(ctx.state.currentProject.name);
+        await ctx.selectProject(pKey);
       }
       return true;
     } catch (err) {
@@ -1673,14 +1753,15 @@
       $('flow-btn-dup').onclick = async () => {
         if (!flowState.draft || !ctx.state.currentProject) return;
         try {
-          const cloned = await ctx.api(`/api/lite/projects/${encodeURIComponent(ctx.state.currentProject.name)}/cases/${encodeURIComponent(flowState.caseId)}/duplicate`, {
+          const pKey = ctx.projKey ? ctx.projKey(ctx.state.currentProject) : (ctx.state.currentProject.id || ctx.state.currentProject.name);
+          const cloned = await ctx.api(`/api/lite/projects/${encodeURIComponent(pKey)}/cases/${encodeURIComponent(flowState.caseId)}/duplicate`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: '{}',
           });
           flowState.dirty = false;
           ctx.showToast(`Flow duplicated as "${cloned.id}"`, 'success');
-          await ctx.selectProject(ctx.state.currentProject.name);
+          await ctx.selectProject(pKey);
           ctx.navigate(`#/flow/${encodeURIComponent(cloned.id)}`);
         } catch (err) {
           ctx.showToast(err.message, 'error');
@@ -1866,7 +1947,8 @@
     $('fm-backdrop').onclick = (e) => { if (e.target.id === 'fm-backdrop') closeModal(); };
     $('fd-confirm').onclick = async () => {
       try {
-        await ctx.api(`/api/lite/projects/${encodeURIComponent(ctx.state.currentProject.name)}/cases/${encodeURIComponent(caseObj.id)}`, {
+        const pKey = ctx.projKey ? ctx.projKey(ctx.state.currentProject) : (ctx.state.currentProject.id || ctx.state.currentProject.name);
+        await ctx.api(`/api/lite/projects/${encodeURIComponent(pKey)}/cases/${encodeURIComponent(caseObj.id)}`, {
           method: 'DELETE',
         });
         closeModal();
@@ -1876,7 +1958,7 @@
           flowState.dirty = false;
         }
         ctx.showToast(`Scenario "${caseObj.id}" deleted`, 'success');
-        await ctx.selectProject(ctx.state.currentProject.name);
+        await ctx.selectProject(pKey);
         if (typeof onDeleted === 'function') onDeleted();
       } catch (err) {
         ctx.showToast(err.message, 'error');

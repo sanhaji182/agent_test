@@ -20,20 +20,23 @@ func runCORS(t *testing.T, allowedOrigins, requestOrigin, method string) *httpte
 	return rec
 }
 
-func TestCORS_WildcardDefault(t *testing.T) {
-	// Wildcard mode: echo request origin instead of "*" to support credentials
-	// (wildcard + credentials is blocked by browsers per the Fetch spec).
-	for _, cfg := range []string{"", "*"} {
-		erroneousOrigin := "https://evil.example.com"
-		rec := runCORS(t, cfg, erroneousOrigin, http.MethodGet)
-		// Echo origin instead of wildcard for credential support
-		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != erroneousOrigin {
-			t.Fatalf("config %q: expected echoed origin, got %q", cfg, got)
-		}
-		// With wildcards we still echo origins, so credentials are allowed
-		if rec.Header().Get("Access-Control-Allow-Credentials") != "true" {
-			t.Fatalf("config %q: wildcard+echo mode must allow credentials", cfg)
-		}
+func TestCORS_EmptyDisablesCrossOriginAndStarDisablesCredentials(t *testing.T) {
+	// Empty CORS_ALLOWED_ORIGINS: strict same-origin (no ACAO or ACAC echoed)
+	recEmpty := runCORS(t, "", "https://evil.example.com", http.MethodGet)
+	if got := recEmpty.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("empty allowlist must not emit ACAO, got %q", got)
+	}
+	if recEmpty.Header().Get("Access-Control-Allow-Credentials") != "" {
+		t.Fatal("empty allowlist must not allow credentials")
+	}
+
+	// Wildcard "*": ACAO * without Allow-Credentials
+	recStar := runCORS(t, "*", "https://evil.example.com", http.MethodGet)
+	if got := recStar.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("wildcard '*' must emit ACAO=*, got %q", got)
+	}
+	if recStar.Header().Get("Access-Control-Allow-Credentials") != "" {
+		t.Fatal("wildcard '*' must never emit Allow-Credentials: true")
 	}
 }
 

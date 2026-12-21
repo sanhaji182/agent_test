@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/go-go-golems/gotest-agent/internal/agent"
+	"github.com/go-go-golems/gotest-agent/internal/auth"
 	"github.com/go-go-golems/gotest-agent/internal/runstore"
 	"github.com/go-go-golems/gotest-agent/internal/spec"
+	"github.com/go-go-golems/gotest-agent/internal/workspace"
 )
 
 func TestWebUI_RealChrome_ZeroConsoleErrors_NavigationAndDarkMode(t *testing.T) {
@@ -477,5 +479,177 @@ auth_profiles:
 	}
 	if _, err := rs.Get("run-triage-1"); !os.IsNotExist(err) {
 		t.Fatalf("expected run-triage-1 to be deleted from runstore, got err=%v", err)
+	}
+}
+
+func TestWebUI_RealChrome_AuthGate_LoginAndLogout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome WebUI auth gate test in short mode")
+	}
+
+	specsDir := t.TempDir()
+	projDir := filepath.Join(specsDir, "demo")
+	if err := os.MkdirAll(filepath.Join(projDir, "cases"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(projDir, "project.yaml"), []byte("name: demo\nbase_url: http://127.0.0.1:9999\nsafety:\n  allowed_hosts: [\"127.0.0.1\", \"localhost\"]\n"), 0644)
+	_ = os.WriteFile(filepath.Join(projDir, "cases", "01_smoke.yaml"), []byte("id: smoke_1\nname: Smoke Check\nmodule: core\ntype: ui\nsteps:\n  - { action: goto, url: / }\n"), 0644)
+
+	rs, err := runstore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandlerWithOptions(specsDir, rs, nil, Options{
+		AdminEmail:    "qa@asisten.digital",
+		AdminPassword: "StrongPassword!123",
+		LockChromePath: true,
+		SandboxFiles:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	proj := spec.DefaultProjectConfig("webui-auth-gate", srv.URL)
+	proj.Safety = spec.SafetyConfig{AllowedHosts: []string{"127.0.0.1", "localhost"}}
+	proj.Browser.Viewport = spec.ViewportConfig{Width: 1100, Height: 780}
+
+	tc := &spec.TestCaseSpec{
+		ID:   "webui_auth_gate_flow",
+		Name: "Verify Studio Auth Gate login, dashboard unlock, and logout in real Chrome",
+		Type: "ui",
+		Steps: []spec.Step{
+			{Action: "goto", URL: "/"},
+			{Action: "assert_visible", Selector: "#auth-gate"},
+			{Action: "assert_visible", Selector: "#auth-email"},
+			{Action: "fill", Selector: "#auth-email", Value: "qa@asisten.digital"},
+			{Action: "fill", Selector: "#auth-password", Value: "StrongPassword!123"},
+			{Action: "click", Selector: "#auth-submit"},
+			{Action: "assert_visible", Selector: "h1.page-title"},
+			{Action: "assert_text", Selector: "h1.page-title", Contains: "QA Overview"},
+			{Action: "assert_visible", Selector: "#btn-logout"},
+			{Action: "click", Selector: "#btn-logout"},
+			{Action: "assert_visible", Selector: "#auth-gate"},
+			{Action: "assert_no_dom_errors"},
+		},
+	}
+
+	runner := agent.NewNativePlaywrightRunner(agent.PlaywrightOptions{
+		Headless:     true,
+		ArtifactsDir: t.TempDir(),
+		StrictMode:   true,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	res, err := runner.RunSpecSuite(ctx, proj, []*spec.TestCaseSpec{tc})
+	if err != nil {
+		t.Fatalf("Playwright AuthGate check failed: %v", err)
+	}
+	if res.Failed != 0 || res.Passed != 1 || len(res.GuardViolations) > 0 {
+		t.Fatalf("AuthGate real Chrome check failed: %+v", res)
+	}
+}
+
+func TestWebUI_RealChrome_MultiUser_ForcePasswordAndWorkspace(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome multi-user WebUI test in short mode")
+	}
+
+	us := auth.NewUserStore()
+	if _, err := us.CreateWithOptions("admin@team.local", "AdminStrong!123", "Admin", auth.RoleAdmin, false); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := runstore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandlerWithOptions(t.TempDir(), rs, nil, Options{
+		MultiUser:      true,
+		Workspace:      workspace.NewMemStore(),
+		ProjectsDir:    t.TempDir(),
+		UserStore:      us,
+		KeyStore:       auth.NewKeyStore(),
+		LockChromePath: true,
+		SandboxFiles:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown()
+
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	proj := spec.DefaultProjectConfig("webui-multiuser", srv.URL)
+	proj.Safety = spec.SafetyConfig{AllowedHosts: []string{"127.0.0.1", "localhost"}}
+	proj.Browser.Viewport = spec.ViewportConfig{Width: 1200, Height: 820}
+
+	tc := &spec.TestCaseSpec{
+		ID:   "webui_multiuser_flow",
+		Name: "Admin creates user and secret, Member changes temp password and gets empty isolated workspace",
+		Type: "ui",
+		Steps: []spec.Step{
+			// 1. Admin login -> #nav-admin visible -> create project + save secret -> open Admin Panel & create member
+			{Action: "goto", URL: "/"},
+			{Action: "assert_visible", Selector: "#auth-gate"},
+			{Action: "fill", Selector: "#auth-email", Value: "admin@team.local"},
+			{Action: "fill", Selector: "#auth-password", Value: "AdminStrong!123"},
+			{Action: "click", Selector: "#auth-submit"},
+			{Action: "assert_visible", Selector: "#nav-admin"},
+			{Action: "click", Selector: "a[data-route='projects']"},
+			{Action: "assert_visible", Selector: "#np-name"},
+			{Action: "fill", Selector: "#np-name", Value: "Admin Private Proj"},
+			{Action: "click", Selector: "#np-submit"},
+			{Action: "assert_visible", Selector: "#sec-key"},
+			{Action: "fill", Selector: "#sec-key", Value: "SECRET_PASS"},
+			{Action: "fill", Selector: "#sec-val", Value: "SuperHidden!999"},
+			{Action: "click", Selector: "#sec-save"},
+			{Action: "assert_text", Selector: "#proj-extras-root", Contains: "SECRET_PASS"},
+			{Action: "click", Selector: "#nav-admin"},
+			{Action: "assert_visible", Selector: "#adm-u-email"},
+			{Action: "fill", Selector: "#adm-u-email", Value: "qa.new@team.local"},
+			{Action: "fill", Selector: "#adm-u-name", Value: "New QA"},
+			{Action: "fill", Selector: "#adm-u-pass", Value: "TempPass!123"},
+			{Action: "click", Selector: "#adm-u-submit"},
+			{Action: "assert_text", Selector: "#adm-users-list", Contains: "qa.new@team.local"},
+			{Action: "click", Selector: "#btn-logout"},
+
+			// 2. Member logs in -> sees mandatory #force-pw-gate -> changes password -> sees empty workspace -> creates own project
+			{Action: "assert_visible", Selector: "#auth-gate"},
+			{Action: "fill", Selector: "#auth-email", Value: "qa.new@team.local"},
+			{Action: "fill", Selector: "#auth-password", Value: "TempPass!123"},
+			{Action: "click", Selector: "#auth-submit"},
+			{Action: "assert_visible", Selector: "#force-pw-gate"},
+			{Action: "fill", Selector: "#fpw-current", Value: "TempPass!123"},
+			{Action: "fill", Selector: "#fpw-new", Value: "MemberStrong!456"},
+			{Action: "fill", Selector: "#fpw-confirm", Value: "MemberStrong!456"},
+			{Action: "click", Selector: "#fpw-submit"},
+			{Action: "assert_visible", Selector: "h1.page-title"},
+			{Action: "assert_text", Selector: "#view-root", Contains: "Your workspace is empty"},
+			{Action: "assert_hidden", Selector: "#nav-admin"},
+			{Action: "click", Selector: "a[data-route='projects']"},
+			{Action: "fill", Selector: "#np-name", Value: "Member Own Proj"},
+			{Action: "click", Selector: "#np-submit"},
+			{Action: "assert_text", Selector: "#view-root", Contains: "Member Own Proj"},
+			{Action: "assert_no_dom_errors"},
+		},
+	}
+
+	runner := agent.NewNativePlaywrightRunner(agent.PlaywrightOptions{
+		Headless:     true,
+		ArtifactsDir: t.TempDir(),
+		StrictMode:   true,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	res, err := runner.RunSpecSuite(ctx, proj, []*spec.TestCaseSpec{tc})
+	if err != nil {
+		t.Fatalf("Playwright MultiUser check failed: %v", err)
+	}
+	if res.Failed != 0 || res.Passed != 1 || len(res.GuardViolations) > 0 {
+		t.Fatalf("MultiUser real Chrome check failed: %+v", res)
 	}
 }

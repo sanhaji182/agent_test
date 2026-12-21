@@ -429,3 +429,85 @@ func TestWebUIHandler_SuitesCRUD_And_OrderedExecution(t *testing.T) {
 		t.Fatalf("expected 200 delete suite, got %d %s", wDel.Code, wDel.Body.String())
 	}
 }
+
+func TestWebUIHandler_PowerUpEndpoints_Compare_JUnit_And_CaseAnnotations(t *testing.T) {
+	specsDir := t.TempDir()
+	projDir := filepath.Join(specsDir, "elang-pilot")
+	if err := os.MkdirAll(filepath.Join(projDir, "cases"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "project.yaml"), []byte("name: elang-pilot\nbase_url: http://127.0.0.1:9999\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	caseYAML := `id: dsb_check
+name: Cek Dasbor
+module: dasbor
+requirement_id: REQ-01
+type: ui
+steps:
+  - { action: goto, url: /dasbor }
+  - { action: assert_visible, selector: "#chart" }
+`
+	if err := os.WriteFile(filepath.Join(projDir, "cases", "01_dsb.yaml"), []byte(caseYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	rs, err := runstore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := rs.Save(&runstore.RunRecord{
+		ID:          "run-base-1",
+		ProjectName: "elang-pilot",
+		BaseURL:     "http://127.0.0.1:9999",
+		Mode:        "headless",
+		State:       "done",
+		CreatedAt:   now.Add(-2 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rs.Save(&runstore.RunRecord{
+		ID:          "run-target-2",
+		ProjectName: "elang-pilot",
+		BaseURL:     "http://127.0.0.1:9999",
+		Mode:        "headless",
+		State:       "failed",
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := NewHandler(specsDir, rs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Case list includes requirement_id & assertion_count
+	wCases := httptest.NewRecorder()
+	h.ServeHTTP(wCases, httptest.NewRequest(http.MethodGet, "/api/lite/projects/elang-pilot/cases", nil))
+	if wCases.Code != 200 {
+		t.Fatalf("expected 200 cases, got %d %s", wCases.Code, wCases.Body.String())
+	}
+	var gotCases []map[string]any
+	if err := json.Unmarshal(wCases.Body.Bytes(), &gotCases); err != nil || len(gotCases) != 1 {
+		t.Fatalf("unexpected cases JSON: %v %s", err, wCases.Body.String())
+	}
+	if gotCases[0]["requirement_id"] != "REQ-01" || gotCases[0]["assertion_count"] != float64(1) {
+		t.Fatalf("expected requirement_id=REQ-01 and assertion_count=1, got %+v", gotCases[0])
+	}
+
+	// 2. Run JUnit XML endpoint
+	wJUnit := httptest.NewRecorder()
+	h.ServeHTTP(wJUnit, httptest.NewRequest(http.MethodGet, "/api/lite/runs/run-target-2/junit", nil))
+	if wJUnit.Code != 200 || !strings.Contains(wJUnit.Body.String(), "<testsuites") {
+		t.Fatalf("expected 200 JUnit XML, got %d %s", wJUnit.Code, wJUnit.Body.String())
+	}
+
+	// 3. Compare endpoint auto-picks baseline and computes diff
+	wCmp := httptest.NewRecorder()
+	h.ServeHTTP(wCmp, httptest.NewRequest(http.MethodGet, "/api/lite/runs/compare?target=run-target-2", nil))
+	if wCmp.Code != 200 || !strings.Contains(wCmp.Body.String(), `"run_a":"run-base-1"`) {
+		t.Fatalf("expected 200 compare with run-base-1, got %d %s", wCmp.Code, wCmp.Body.String())
+	}
+}

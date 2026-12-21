@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,14 +16,15 @@ import (
 
 // APIKeyEntry represents a single API key with its associated role and metadata.
 type APIKeyEntry struct {
-	ID        string    `json:"id"`
-	Key       string    `json:"key"`    // plain key (only returned on creation)
-	KeyHash   string    `json:"-"`      // SHA-256 hash for storage
-	Label     string    `json:"label"`  // human-readable name (e.g., "John's Key", "CI Pipeline")
-	Role      Role      `json:"role"`   // admin, reviewer, viewer, api_client
-	Active    bool      `json:"active"` // can be disabled without deleting
-	CreatedAt time.Time `json:"created_at"`
-	CreatedBy string    `json:"created_by,omitempty"`
+	ID          string    `json:"id"`
+	Key         string    `json:"key"`    // plain key (only returned on creation)
+	KeyHash     string    `json:"-"`      // SHA-256 hash for storage
+	Label       string    `json:"label"`  // human-readable name (e.g., "John's Key", "CI Pipeline")
+	Role        Role      `json:"role"`   // admin, member, reviewer, viewer, api_client
+	Active      bool      `json:"active"` // can be disabled without deleting
+	CreatedAt   time.Time `json:"created_at"`
+	CreatedBy   string    `json:"created_by,omitempty"`
+	OwnerUserID string    `json:"owner_user_id,omitempty"`
 }
 
 // KeyStore manages multiple API keys with role assignments.
@@ -50,9 +52,17 @@ func (ks *KeyStore) EnableDB(pool *pgxpool.Pool) {
 	}
 }
 
-// Validate checks whether an API key is valid and returns the associated role and label.
-// Returns the role and label if valid, or empty strings if not found/inactive.
+// Validate checks whether an API key is valid and returns the associated role, label, and ID.
 func (ks *KeyStore) Validate(key string) (Role, string, string, bool) {
+	entry, ok := ks.ValidateFull(key)
+	if !ok {
+		return "", "", "", false
+	}
+	return entry.Role, entry.Label, entry.ID, true
+}
+
+// ValidateFull checks whether an API key is valid and returns a copy of the full entry (without KeyHash/plain Key).
+func (ks *KeyStore) ValidateFull(key string) (*APIKeyEntry, bool) {
 	hash := hashKey(key)
 
 	ks.mu.RLock()
@@ -60,14 +70,21 @@ func (ks *KeyStore) Validate(key string) (Role, string, string, bool) {
 
 	entry, ok := ks.keys[hash]
 	if !ok || !entry.Active {
-		return "", "", "", false
+		return nil, false
 	}
-	return entry.Role, entry.Label, entry.ID, true
+	cp := *entry
+	cp.Key = ""
+	return &cp, true
 }
 
 // Create generates a new API key with the given label and role.
 // Returns the full entry including the plain key (only time it's visible).
 func (ks *KeyStore) Create(label string, role Role, createdBy string) (*APIKeyEntry, error) {
+	return ks.CreateForUser(label, role, createdBy, "")
+}
+
+// CreateForUser generates a new API key optionally bound to an ownerUserID.
+func (ks *KeyStore) CreateForUser(label string, role Role, createdBy, ownerUserID string) (*APIKeyEntry, error) {
 	if label == "" {
 		return nil, fmt.Errorf("label is required")
 	}
@@ -82,14 +99,15 @@ func (ks *KeyStore) Create(label string, role Role, createdBy string) (*APIKeyEn
 	hash := hashKey(plain)
 
 	entry := &APIKeyEntry{
-		ID:        uuid.New().String(),
-		Key:       plain,
-		KeyHash:   hash,
-		Label:     label,
-		Role:      role,
-		Active:    true,
-		CreatedAt: time.Now(),
-		CreatedBy: createdBy,
+		ID:          uuid.New().String(),
+		Key:         plain,
+		KeyHash:     hash,
+		Label:       label,
+		Role:        role,
+		Active:      true,
+		CreatedAt:   time.Now(),
+		CreatedBy:   createdBy,
+		OwnerUserID: strings.TrimSpace(ownerUserID),
 	}
 
 	ks.mu.Lock()
@@ -99,11 +117,32 @@ func (ks *KeyStore) Create(label string, role Role, createdBy string) (*APIKeyEn
 
 	if ks.dbPool != nil {
 		if err := ks.persistDB(entry); err != nil {
-			slog.Warn("keystore: gagal persist create", "error", err)
+			ks.mu.Lock()
+			delete(ks.keys, hash)
+			delete(ks.byID, entry.ID)
+			ks.mu.Unlock()
+			return nil, fmt.Errorf("persist api key: %w", err)
 		}
 	}
 
 	return entry, nil
+}
+
+// ListByOwner returns all API keys belonging to ownerUserID (without plain keys).
+func (ks *KeyStore) ListByOwner(ownerUserID string) []APIKeyEntry {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	ks.mu.RLock()
+	defer ks.mu.RUnlock()
+	var result []APIKeyEntry
+	for _, entry := range ks.byID {
+		if ownerUserID == "" || entry.OwnerUserID != ownerUserID {
+			continue
+		}
+		cp := *entry
+		cp.Key = ""
+		result = append(result, cp)
+	}
+	return result
 }
 
 // List returns all API key entries (without plain keys).
@@ -204,15 +243,21 @@ func hashKey(key string) string {
 func (ks *KeyStore) persistDB(e *APIKeyEntry) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
+	var owner *string
+	if strings.TrimSpace(e.OwnerUserID) != "" {
+		v := strings.TrimSpace(e.OwnerUserID)
+		owner = &v
+	}
 	_, err := ks.dbPool.Exec(ctx, `
-		INSERT INTO api_keys (id, key_hash, name, role, active, created_by, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		INSERT INTO api_keys (id, key_hash, name, role, active, created_by, owner_user_id, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		ON CONFLICT (id) DO UPDATE SET
 			name = EXCLUDED.name,
 			role = EXCLUDED.role,
 			active = EXCLUDED.active,
-			created_by = EXCLUDED.created_by`,
-		e.ID, e.KeyHash, e.Label, string(e.Role), e.Active, e.CreatedBy, e.CreatedAt)
+			created_by = EXCLUDED.created_by,
+			owner_user_id = EXCLUDED.owner_user_id`,
+		e.ID, e.KeyHash, e.Label, string(e.Role), e.Active, e.CreatedBy, owner, e.CreatedAt)
 	return err
 }
 
@@ -234,7 +279,7 @@ func (ks *KeyStore) loadDB() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	rows, err := ks.dbPool.Query(ctx, `
-		SELECT id::text, key_hash, COALESCE(name,''), role, active, COALESCE(created_by,''), created_at
+		SELECT id::text, key_hash, COALESCE(name,''), role, active, COALESCE(created_by,''), COALESCE(owner_user_id,''), created_at
 		FROM api_keys`)
 	if err != nil {
 		return err
@@ -245,7 +290,7 @@ func (ks *KeyStore) loadDB() error {
 	for rows.Next() {
 		var e APIKeyEntry
 		var role string
-		if err := rows.Scan(&e.ID, &e.KeyHash, &e.Label, &role, &e.Active, &e.CreatedBy, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.KeyHash, &e.Label, &role, &e.Active, &e.CreatedBy, &e.OwnerUserID, &e.CreatedAt); err != nil {
 			return err
 		}
 		e.Role = Role(role)

@@ -74,6 +74,14 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
           <span>System Status</span>
         </a>
+        <a href="#/account" data-route="account" id="nav-account" class="nav-item" style="display:none;">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M20 21a8 8 0 1 0-16 0"/></svg>
+          <span>Account &amp; Keys</span>
+        </a>
+        <a href="#/admin" data-route="admin" id="nav-admin" class="nav-item" style="display:none;">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><circle cx="12" cy="11" r="3"/></svg>
+          <span>Admin Panel</span>
+        </a>
       </nav>
 
       <div class="sidebar-footer">
@@ -115,10 +123,12 @@
         </div>
 
         <div class="topbar-right">
+          <span id="topbar-readonly-badge" class="badge badge-amber" style="display:none;">Read-Only</span>
           <a href="#/doctor" class="doctor-pill" id="topbar-doctor" title="View local Chrome & Playwright diagnostics">
             <span class="doctor-dot" id="topbar-doctor-dot"></span>
             <span id="topbar-doctor-text">Checking...</span>
           </a>
+          <button id="btn-logout" class="btn btn-ghost btn-sm" type="button" style="display:none;" title="Sign out">Sign Out</button>
           <button id="btn-theme-toggle" class="icon-btn" title="Toggle Light/Dark theme" aria-label="Toggle theme"></button>
         </div>
       </header>
@@ -168,8 +178,86 @@
   <!-- Viewport-level Flow Modals Host -->
   <div id="flow-modal-host"></div>
 
+  <!-- Authentication Gate (shown only when server auth is enabled and user is not signed in) -->
+  <div id="auth-gate" class="auth-gate" style="display:none;" role="dialog" aria-modal="true" aria-label="GoTest Studio Sign In">
+    <div class="auth-card">
+      <div class="auth-head">
+        <div class="brand-badge" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        </div>
+        <div>
+          <div class="auth-title">GoTest Studio</div>
+          <div class="auth-sub">Sign in to access test specs, runs, and evidence reports</div>
+        </div>
+      </div>
+
+      <div id="auth-tabs" class="auth-tabs">
+        <button type="button" class="auth-tab active" data-auth-mode="password">Email &amp; Password</button>
+        <button type="button" class="auth-tab" data-auth-mode="apikey">API Key</button>
+      </div>
+
+      <form id="auth-form" class="stack-3" autocomplete="on">
+        <div id="auth-password-fields" class="stack-3">
+          <div>
+            <label class="stat-label" for="auth-email" style="display:block;">Email</label>
+            <input id="auth-email" class="input" type="email" value="admin@gotest.local" placeholder="admin@gotest.local" autocomplete="username" />
+          </div>
+          <div>
+            <label class="stat-label" for="auth-password" style="display:block;">Password</label>
+            <input id="auth-password" class="input" type="password" placeholder="Enter your password" autocomplete="current-password" />
+          </div>
+        </div>
+
+        <div id="auth-apikey-fields" class="stack-3" style="display:none;">
+          <div>
+            <label class="stat-label" for="auth-apikey" style="display:block;">API Key</label>
+            <input id="auth-apikey" class="input font-mono" type="password" placeholder="Paste API_KEY or gta_..." autocomplete="off" />
+          </div>
+        </div>
+
+        <div id="auth-error" class="auth-error" style="display:none;" role="alert"></div>
+
+        <button id="auth-submit" class="btn btn-primary btn-full" type="submit" style="padding:9px 12px;">Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Mandatory First-Login / Reset Password Change Gate -->
+  <div id="force-pw-gate" class="auth-gate" style="display:none;" role="dialog" aria-modal="true" aria-label="Change Password Required">
+    <div class="auth-card">
+      <div class="auth-head">
+        <div class="brand-badge" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        </div>
+        <div>
+          <div class="auth-title">Password Change Required</div>
+          <div class="auth-sub">Set a new personal password (min 8 characters) before entering your workspace</div>
+        </div>
+      </div>
+
+      <form id="fpw-form" class="stack-3">
+        <div>
+          <label class="stat-label" for="fpw-current" style="display:block;">Current Temporary Password</label>
+          <input id="fpw-current" class="input" type="password" autocomplete="current-password" required />
+        </div>
+        <div>
+          <label class="stat-label" for="fpw-new" style="display:block;">New Password</label>
+          <input id="fpw-new" class="input" type="password" autocomplete="new-password" required />
+        </div>
+        <div>
+          <label class="stat-label" for="fpw-confirm" style="display:block;">Confirm New Password</label>
+          <input id="fpw-confirm" class="input" type="password" autocomplete="new-password" required />
+        </div>
+        <div id="fpw-error" class="auth-error" style="display:none;" role="alert"></div>
+        <button id="fpw-submit" class="btn btn-primary btn-full" type="submit" style="padding:9px 12px;">Update Password &amp; Continue</button>
+        <button id="fpw-logout" class="btn btn-ghost btn-full" type="button">Sign Out</button>
+      </form>
+    </div>
+  </div>
+
   <script src="/assets/flow.js"></script>
   <script src="/assets/suites.js"></script>
+  <script src="/assets/admin.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

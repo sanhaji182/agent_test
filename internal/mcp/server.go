@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-go-golems/gotest-agent/internal/agent"
+	"github.com/go-go-golems/gotest-agent/internal/compare"
 	"github.com/go-go-golems/gotest-agent/internal/report"
 	"github.com/go-go-golems/gotest-agent/internal/runstore"
 	"github.com/go-go-golems/gotest-agent/internal/spec"
@@ -90,6 +91,7 @@ func (s *Server) registerTools() {
 		mcp.NewTool("run_suite",
 			mcp.WithDescription("Execute a project suite or filtered module/tag offline with 0 false-green guards"),
 			mcp.WithString("project", mcp.Required(), mcp.Description("Project name or directory")),
+			mcp.WithString("suite", mcp.Description("Optional named suite ID from suites/*.yaml (runs in exact order)")),
 			mcp.WithString("specs_dir", mcp.Description("Root specs directory (default ./specs)")),
 			mcp.WithString("module", mcp.Description("Filter by module")),
 			mcp.WithString("tag", mcp.Description("Filter by tag")),
@@ -98,6 +100,15 @@ func (s *Server) registerTools() {
 			mcp.WithBoolean("video", mcp.Description("Record WebM video")),
 		),
 		s.handleRunSuite,
+	)
+
+	s.mcpServer.AddTool(
+		mcp.NewTool("compare_runs",
+			mcp.WithDescription("Compare two stored runs to detect regressions, recovered scenarios, and latency slowdowns"),
+			mcp.WithString("target_run_id", mcp.Required(), mcp.Description("Newer run ID to inspect")),
+			mcp.WithString("base_run_id", mcp.Description("Baseline run ID (optional; defaults to latest prior run of same project)")),
+		),
+		s.handleCompareRuns,
 	)
 
 	s.mcpServer.AddTool(
@@ -194,12 +205,16 @@ func (s *Server) handleRunSpec(ctx context.Context, req mcp.CallToolRequest) (*m
 
 	var proj *spec.ProjectConfig
 	var cases []*spec.TestCaseSpec
+	var allCases []*spec.TestCaseSpec
 	var err error
 
 	if specPath != "" {
 		cases, proj, err = spec.LoadCaseFile(specPath)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("load spec_path: %v", err)), nil
+		}
+		if proj != nil && proj.Dir != "" {
+			allCases, _ = spec.DiscoverCases(proj.Dir)
 		}
 		if caseID != "" {
 			cases = spec.FilterCases(cases, caseID, "", "", "")
@@ -209,11 +224,11 @@ func (s *Server) handleRunSpec(ctx context.Context, req mcp.CallToolRequest) (*m
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		all, err := spec.DiscoverCases(proj.Dir)
+		allCases, err = spec.DiscoverCases(proj.Dir)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		cases = spec.FilterCases(all, caseID, "", "", "")
+		cases = spec.FilterCases(allCases, caseID, "", "", "")
 	} else {
 		return mcp.NewToolResultError("provide either spec_path or project (+ optional case_id)"), nil
 	}
@@ -221,11 +236,12 @@ func (s *Server) handleRunSpec(ctx context.Context, req mcp.CallToolRequest) (*m
 	if len(cases) == 0 {
 		return mcp.NewToolResultError("no matching test cases found"), nil
 	}
-	return s.executeDeterministic(ctx, proj, cases, baseURL, headed, uat, video)
+	return s.executeDeterministic(ctx, proj, cases, allCases, "", "", baseURL, headed, uat, video)
 }
 
 func (s *Server) handleRunSuite(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	projName := strArg(req.Params.Arguments, "project", "")
+	suiteID := strArg(req.Params.Arguments, "suite", "")
 	specsDir := strArg(req.Params.Arguments, "specs_dir", s.specsDir)
 	mod := strArg(req.Params.Arguments, "module", "")
 	tag := strArg(req.Params.Arguments, "tag", "")
@@ -241,17 +257,35 @@ func (s *Server) handleRunSuite(ctx context.Context, req mcp.CallToolRequest) (*
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	cases := spec.FilterCases(all, "", mod, tag, "")
+
+	var cases []*spec.TestCaseSpec
+	suiteName := ""
+	if suiteID != "" {
+		suites, sErr := spec.DiscoverSuites(proj.Dir)
+		if sErr != nil {
+			return mcp.NewToolResultError(sErr.Error()), nil
+		}
+		found := spec.FindSuiteByID(suites, suiteID)
+		if found == nil {
+			return mcp.NewToolResultError(fmt.Sprintf("suite %q not found in project %s", suiteID, proj.Name)), nil
+		}
+		suiteID = found.ID
+		suiteName = found.Name
+		cases = spec.SelectCasesInOrder(all, found.CaseIDs)
+	} else {
+		cases = spec.FilterCases(all, "", mod, tag, "")
+	}
 	if len(cases) == 0 {
 		return mcp.NewToolResultError("no matching test cases found"), nil
 	}
-	return s.executeDeterministic(ctx, proj, cases, baseURL, headed, false, video)
+	return s.executeDeterministic(ctx, proj, cases, all, suiteID, suiteName, baseURL, headed, false, video)
 }
 
 func (s *Server) executeDeterministic(
 	ctx context.Context,
 	proj *spec.ProjectConfig,
-	cases []*spec.TestCaseSpec,
+	cases, allCases []*spec.TestCaseSpec,
+	suiteID, suiteName string,
 	baseURL string,
 	headed, uat, video bool,
 ) (*mcp.CallToolResult, error) {
@@ -263,38 +297,20 @@ func (s *Server) executeDeterministic(
 		}
 	}
 
-	var uiCases, apiCases []*spec.TestCaseSpec
-	for _, c := range cases {
-		if strings.EqualFold(c.Type, "api") {
-			apiCases = append(apiCases, c)
-		} else {
-			uiCases = append(uiCases, c)
-		}
-	}
-
-	combined := &agent.RunResult{Failures: []agent.Failure{}}
-	if len(uiCases) > 0 {
-		pwRunner := agent.NewNativePlaywrightRunner(agent.PlaywrightOptions{
+	combined, err := agent.ExecuteUnifiedSuite(ctx, proj, cases, agent.UnifiedSuiteOptions{
+		AllCases: allCases,
+		Playwright: agent.PlaywrightOptions{
 			Headless:        !headed && !uat,
 			UATMode:         uat,
+			ScreenshotMode:  "evidence",
 			RecordVideo:     video,
 			ArtifactsDir:    artDir,
 			BaseURLOverride: baseURL,
 			StrictMode:      true,
-		})
-		res, err := pwRunner.RunSpecSuite(ctx, proj, uiCases)
-		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("ui execution failed: %v", err)), nil
-		}
-		mergeResult(combined, res)
-	}
-	if len(apiCases) > 0 {
-		apiRunner := agent.NewNativeAPIRunner(agent.APIOptions{BaseURLOverride: baseURL})
-		res, err := apiRunner.RunSpecSuite(ctx, proj, apiCases)
-		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("api execution failed: %v", err)), nil
-		}
-		mergeResult(combined, res)
+		},
+	})
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("suite execution failed: %v", err)), nil
 	}
 
 	state := agent.StateDone
@@ -326,16 +342,24 @@ func (s *Server) executeDeterministic(
 			if f, err := os.Create(repPath); err == nil {
 				_ = report.GenerateUATReport(f, tr, report.UATReportMeta{
 					ProjectName: proj.Name,
+					SuiteName:   suiteName,
 					Mode:        "MCP Deterministic",
 				})
 				_ = f.Close()
 				combined.ReportPath = repPath
+			}
+			caseIDs := make([]string, 0, len(cases))
+			for _, c := range cases {
+				caseIDs = append(caseIDs, c.ID)
 			}
 			_ = s.runStore.Save(&runstore.RunRecord{
 				ID:           runID,
 				ProjectName:  proj.Name,
 				ProjectDir:   proj.Dir,
 				BaseURL:      targetBase,
+				SuiteID:      suiteID,
+				SuiteName:    suiteName,
+				CaseIDs:      caseIDs,
 				Mode:         "mcp",
 				State:        state,
 				Result:       combined,
@@ -352,6 +376,44 @@ func (s *Server) executeDeterministic(
 	s.mu.Unlock()
 
 	b, _ := json.MarshalIndent(tr, "", "  ")
+	return mcp.NewToolResultText(string(b)), nil
+}
+
+func (s *Server) handleCompareRuns(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	targetID := strArg(req.Params.Arguments, "target_run_id", "")
+	baseID := strArg(req.Params.Arguments, "base_run_id", "")
+	if targetID == "" {
+		return mcp.NewToolResultError("target_run_id is required"), nil
+	}
+	if s.runStore == nil {
+		return mcp.NewToolResultError("runStore is unavailable"), nil
+	}
+	targetRec, err := s.runStore.Get(targetID)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("target run %s not found: %v", targetID, err)), nil
+	}
+	var baseRec *runstore.RunRecord
+	if baseID != "" {
+		baseRec, err = s.runStore.Get(baseID)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("base run %s not found: %v", baseID, err)), nil
+		}
+	} else {
+		list, lErr := s.runStore.List(targetRec.ProjectName, 30)
+		if lErr == nil {
+			for _, cand := range list {
+				if cand.ID != targetRec.ID && cand.State != agent.StateRunning {
+					baseRec = cand
+					break
+				}
+			}
+		}
+		if baseRec == nil {
+			return mcp.NewToolResultError("no prior run available to compare against"), nil
+		}
+	}
+	res := compare.Compare(baseRec.ToTestRun(), targetRec.ToTestRun())
+	b, _ := json.MarshalIndent(res, "", "  ")
 	return mcp.NewToolResultText(string(b)), nil
 }
 
@@ -480,19 +542,4 @@ func boolArg(args map[string]any, key string) bool {
 		return v
 	}
 	return false
-}
-
-func mergeResult(dst, src *agent.RunResult) {
-	if src == nil {
-		return
-	}
-	dst.Passed += src.Passed
-	dst.Failed += src.Failed
-	dst.Total += src.Total
-	dst.DurationMs += src.DurationMs
-	dst.Failures = append(dst.Failures, src.Failures...)
-	dst.Cases = append(dst.Cases, src.Cases...)
-	dst.GuardViolations = append(dst.GuardViolations, src.GuardViolations...)
-	dst.APILogs = append(dst.APILogs, src.APILogs...)
-	dst.Screenshots = append(dst.Screenshots, src.Screenshots...)
 }

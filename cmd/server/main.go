@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,14 +17,32 @@ import (
 	"github.com/go-go-golems/gotest-agent/internal/queue"
 	"github.com/go-go-golems/gotest-agent/internal/tracing"
 	"github.com/hibiken/asynq"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func main() {
 	cfg := config.Load()
 
-	if cfg.AppEnv != "development" && cfg.Mode != "lite" && cfg.APIKey == "" {
-		slog.Error("API_KEY is required in production mode (set APP_ENV=development to bypass)")
+	if cfg.MultiUser && !cfg.DatabaseURLExplicit {
+		slog.Error("DATABASE_URL is required when GOTEST_MULTI_USER=true")
 		os.Exit(1)
+	}
+	needsAuth := !cfg.MultiUser && (!strings.EqualFold(cfg.AppEnv, "development") ||
+		cfg.AuthRequired ||
+		(!config.IsLoopbackHost(cfg.BindHost) && !cfg.AllowInsecureNoAuth))
+	if needsAuth && !cfg.HasAuthCredentials() {
+		slog.Error("Authentication credentials required (set GOTEST_ADMIN_PASSWORD_HASH, GOTEST_ADMIN_PASSWORD, or API_KEY)")
+		os.Exit(1)
+	}
+	if cfg.AdminPassword != "" && len(cfg.AdminPassword) < 8 {
+		slog.Error("GOTEST_ADMIN_PASSWORD must be at least 8 characters")
+		os.Exit(1)
+	}
+	if hash := strings.TrimSpace(cfg.AdminPasswordHash); hash != "" {
+		if _, err := bcrypt.Cost([]byte(hash)); err != nil {
+			slog.Error("GOTEST_ADMIN_PASSWORD_HASH is not a valid bcrypt hash (if using Docker Compose, escape $ as $$)", "error", err)
+			os.Exit(1)
+		}
 	}
 
 	ctx := context.Background()
@@ -44,14 +64,22 @@ func main() {
 	var store db.RunStore
 	var settingsStore *db.SettingsStore
 
-	if cfg.Mode != "lite" && cfg.DatabaseURL != "" {
+	if cfg.MultiUser || (cfg.Mode != "lite" && cfg.DatabaseURLExplicit) {
 		pgStore, err := db.NewStore(ctx, cfg.DatabaseURL)
 		if err != nil {
+			if cfg.MultiUser {
+				slog.Error("failed to connect to PostgreSQL in multi-user mode", "error", err)
+				os.Exit(1)
+			}
 			slog.Warn("db not available, using in-memory store", "error", err)
 			store = db.NewMemoryStore()
 		} else {
 			defer pgStore.Close()
-			if err := db.RunMigrations(ctx, cfg.DatabaseURL); err != nil {
+			if err := db.Migrate(ctx, pgStore.Pool()); err != nil {
+				if cfg.MultiUser {
+					slog.Error("database migration failed in multi-user mode", "error", err)
+					os.Exit(1)
+				}
 				slog.Warn("migrations failed", "error", err)
 			}
 			store = pgStore
@@ -63,6 +91,10 @@ func main() {
 	}
 
 	srv := api.NewServer(cfg, store, settingsStore)
+	if cfg.MultiUser && srv.UserCount() == 0 {
+		slog.Error("multi-user mode requires at least 1 admin user; set GOTEST_ADMIN_PASSWORD_HASH (or GOTEST_ADMIN_PASSWORD) on initial bootstrap")
+		os.Exit(1)
+	}
 
 	// Reap runs left in-flight by a previous instance. After a restart no
 	// goroutine owns them, so they would otherwise stay "running" forever.
@@ -98,14 +130,14 @@ func main() {
 	// Failure notifier: records notifications (+ schedule webhooks) on run_failed
 	go srv.StartFailureNotifier(ctx)
 
-	addr := ":" + cfg.AppPort
+	addr := net.JoinHostPort(cfg.BindHost, cfg.AppPort)
 	slog.Info("starting server", "addr", addr)
 	hs := &http.Server{
 		Addr:              addr,
 		Handler:           srv,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      0,
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -116,6 +148,7 @@ func main() {
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		sig := <-sigCh
 		slog.Info("shutting down", "signal", sig.String())
+		srv.Shutdown()
 		cancel()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shutdownCancel()

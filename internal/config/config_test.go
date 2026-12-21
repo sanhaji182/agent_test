@@ -74,3 +74,56 @@ func TestLoad_InvalidIntFallsBack(t *testing.T) {
 		t.Fatalf("expected fallback 10 for zero STEEL_MAX_SESSIONS, got %d", cfg.SteelMaxSessions)
 	}
 }
+
+func TestLoad_DiskGuardDefaultsAndOverrides(t *testing.T) {
+	for _, k := range []string{"GOTEST_MAX_ARTIFACTS_MB", "GOTEST_RUN_RETENTION_DAYS", "GOTEST_DISABLE_VIDEO", "GOTEST_ALLOW_VIDEO"} {
+		t.Setenv(k, "")
+	}
+	cfg := Load()
+	if cfg.MaxArtifactsMB != 1024 {
+		t.Fatalf("expected MaxArtifactsMB default 1024, got %d", cfg.MaxArtifactsMB)
+	}
+	if cfg.RunRetentionDays != 7 {
+		t.Fatalf("expected RunRetentionDays default 7, got %d", cfg.RunRetentionDays)
+	}
+	if cfg.DisableVideo {
+		t.Fatal("expected DisableVideo default false")
+	}
+
+	// Explicit 0 disables caps instead of falling back to defaults.
+	t.Setenv("GOTEST_MAX_ARTIFACTS_MB", "0")
+	t.Setenv("GOTEST_RUN_RETENTION_DAYS", "0")
+	t.Setenv("GOTEST_ALLOW_VIDEO", "false")
+	cfg = Load()
+	if cfg.MaxArtifactsMB != 0 {
+		t.Fatalf("expected MaxArtifactsMB 0, got %d", cfg.MaxArtifactsMB)
+	}
+	if cfg.RunRetentionDays != 0 {
+		t.Fatalf("expected RunRetentionDays 0, got %d", cfg.RunRetentionDays)
+	}
+	if !cfg.DisableVideo {
+		t.Fatal("expected DisableVideo true when GOTEST_ALLOW_VIDEO=false")
+	}
+
+	t.Setenv("GOTEST_ALLOW_VIDEO", "")
+	t.Setenv("GOTEST_DISABLE_VIDEO", "true")
+	cfg = Load()
+	if !cfg.DisableVideo {
+		t.Fatal("expected DisableVideo true when GOTEST_DISABLE_VIDEO=true")
+	}
+
+	t.Setenv("GOTEST_MAX_ARTIFACTS_MB", "512")
+	t.Setenv("GOTEST_RUN_RETENTION_DAYS", "14")
+	t.Setenv("GOTEST_DISABLE_VIDEO", "false")
+	cfg = Load()
+	if cfg.MaxArtifactsMB != 512 || cfg.RunRetentionDays != 14 || cfg.DisableVideo {
+		t.Fatalf("unexpected overrides: maxMB=%d retentionDays=%d disableVideo=%v", cfg.MaxArtifactsMB, cfg.RunRetentionDays, cfg.DisableVideo)
+	}
+
+	t.Setenv("GOTEST_MAX_ARTIFACTS_MB", "-5")
+	t.Setenv("GOTEST_RUN_RETENTION_DAYS", "abc")
+	cfg = Load()
+	if cfg.MaxArtifactsMB != 1024 || cfg.RunRetentionDays != 7 {
+		t.Fatalf("expected fallbacks on invalid values, got maxMB=%d retentionDays=%d", cfg.MaxArtifactsMB, cfg.RunRetentionDays)
+	}
+}

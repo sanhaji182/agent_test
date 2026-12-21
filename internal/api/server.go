@@ -32,6 +32,7 @@ import (
 	"github.com/go-go-golems/gotest-agent/internal/visual"
 	"github.com/go-go-golems/gotest-agent/internal/webhook"
 	"github.com/go-go-golems/gotest-agent/internal/workflow"
+	"github.com/go-go-golems/gotest-agent/internal/workspace"
 	"github.com/google/uuid"
 )
 
@@ -67,6 +68,9 @@ type Server struct {
 	cancelsMu     sync.RWMutex
 	metrics       *appmetrics.Metrics                 // Prometheus-format application metrics
 	aiClientFn    func(ctx context.Context) ai.Client // test hook for drift generation; nil uses aiClient
+	loginLimiter  *auth.RateLimiter
+	liteEvents    *events.Store
+	wsStore       workspace.Store
 	liteRunStore  *runstore.Store
 	webuiHandler  http.Handler
 }
@@ -80,20 +84,26 @@ func NewServer(cfg *config.Config, store db.RunStore, settingsStore *db.Settings
 	r.Use(middleware.Recoverer)
 	r.Use(tracing.HTTPMiddleware())              // distributed tracing for all HTTP requests
 	r.Use(rateLimitMiddleware(100, time.Minute)) // 100 req/min per client IP
+	r.Use(securityHeadersMiddleware)
 	r.Use(newCORSMiddleware(cfg.CORSAllowedOrigins))
 	r.Use(instrumentMiddleware(appm)) // count API requests/errors for /metrics
 
 	evtStore := events.NewStore()
+	liteEvtStore := events.NewStore() // stays in-memory; lite run IDs are not in test_runs FK table
 
 	projectStore := project.Store(project.NewMemoryStore())
 	planningStore := planning.Store(planning.NewMemoryStore())
 	scheduleStore := schedule.Repository(schedule.NewStore())
+	var wsStore workspace.Store
 	if pgStore, ok := store.(*db.Store); ok {
 		pool := pgStore.Pool()
 		projectStore = project.NewDBStore(pool)
 		planningStore = planning.NewDBStore(pool)
 		scheduleStore = schedule.NewDBStore(pool)
+		wsStore = workspace.NewPGStore(pool)
 		evtStore.EnableDB(pool) // ADR-003 Phase 1: persist events to PostgreSQL
+	} else if cfg != nil && cfg.MultiUser {
+		wsStore = workspace.NewMemStore()
 	}
 
 	// Init JWT auth for dashboard cookie authentication
@@ -116,9 +126,11 @@ func NewServer(cfg *config.Config, store db.RunStore, settingsStore *db.Settings
 		store:       store,
 		settings:    settingsStore,
 		projects:    projectStore,
-		planning:    planningStore,
-		events:      evtStore,
-		recordings:  recordings.NewStore(),
+		planning:     planningStore,
+		events:       evtStore,
+		liteEvents:   liteEvtStore,
+		wsStore:      wsStore,
+		recordings:   recordings.NewStore(),
 		visuals:     visual.NewStore(),
 		schedules:   scheduleStore,
 		releases:    release.NewStore(),
@@ -135,9 +147,10 @@ func NewServer(cfg *config.Config, store db.RunStore, settingsStore *db.Settings
 		steel:       steelClient,
 		llmProfiles: llmprofile.NewStore(),
 		userStore:   auth.NewUserStore(),
-		runSem:      make(chan struct{}, cfg.MaxConcurrentRuns),
-		runCancels:  make(map[string]context.CancelFunc),
-		metrics:     appm,
+		runSem:       make(chan struct{}, cfg.MaxConcurrentRuns),
+		runCancels:   make(map[string]context.CancelFunc),
+		loginLimiter: auth.NewRateLimiter(10, time.Minute),
+		metrics:      appm,
 	}
 	if pgStore, ok := store.(*db.Store); ok {
 		pool := pgStore.Pool()
@@ -155,13 +168,55 @@ func NewServer(cfg *config.Config, store db.RunStore, settingsStore *db.Settings
 	}
 	s.driftDetector = drift.NewDetector(s.drifts)
 
-	// Bootstrap admin default untuk login email+password (first-run setup).
-	// Password default memakai API_KEY; bisa diganti lewat manajemen user.
-	s.userStore.SeedDefaultAdmin("admin@gotest.local", cfg.APIKey, "Administrator")
-	s.keyStore.SeedDefaultKey()
+	// Bootstrap admin default hanya bila password / hash admin dikonfigurasi secara eksplisit (tidak pernah memakai password default lemah).
+	if cfg != nil {
+		adminEmail := strings.TrimSpace(cfg.AdminEmail)
+		if adminEmail == "" {
+			adminEmail = "admin@gotest.local"
+		}
+		if strings.TrimSpace(cfg.AdminPasswordHash) != "" {
+			s.userStore.SeedDefaultAdminHash(adminEmail, cfg.AdminPasswordHash, "Administrator")
+		} else if strings.TrimSpace(cfg.AdminPassword) != "" {
+			s.userStore.SeedDefaultAdmin(adminEmail, cfg.AdminPassword, "Administrator")
+		}
+	}
+	if cfg == nil || (!strings.EqualFold(cfg.Mode, "lite") && !cfg.MultiUser) {
+		s.keyStore.SeedDefaultKey()
+	}
 	s.initLiteSupport()
 	s.routes()
 	return s
+}
+
+// UserCount returns the number of registered dashboard users.
+func (s *Server) UserCount() int {
+	if s.userStore == nil {
+		return 0
+	}
+	return s.userStore.Count()
+}
+
+// WorkspaceStore returns the configured multi-user workspace store (nil when single-user).
+func (s *Server) WorkspaceStore() workspace.Store {
+	return s.wsStore
+}
+
+// Shutdown cancels active runs and tears down any embedded WebUI background workers cleanly.
+func (s *Server) Shutdown() {
+	s.cancelsMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(s.runCancels))
+	for _, c := range s.runCancels {
+		if c != nil {
+			cancels = append(cancels, c)
+		}
+	}
+	s.cancelsMu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+	if sd, ok := s.webuiHandler.(interface{ Shutdown() }); ok {
+		sd.Shutdown()
+	}
 }
 
 func (s *Server) Events() *events.Store          { return s.events }
@@ -171,15 +226,34 @@ func (s *Server) Schedules() schedule.Repository { return s.schedules }
 func (s *Server) Releases() *release.Store       { return s.releases }
 func (s *Server) Notifications() *notify.Store   { return s.notifs }
 
-// newCORSMiddleware builds the CORS middleware from a comma-separated origin
-// allowlist (CORS_ALLOWED_ORIGINS). Empty or "*" keeps the historical wildcard
-// (development). With an allowlist, only matching Origin headers are echoed
-// back (with Vary: Origin) — README security guidance DG-12.
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) loginRateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.loginLimiter.Allow(auth.ClientIP(r)) {
+			w.Header().Set("Retry-After", "60")
+			writeJSONError(w, http.StatusTooManyRequests, "too many login attempts; please wait 60s")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// newCORSMiddleware builds the CORS middleware from CORS_ALLOWED_ORIGINS.
+// Empty disables cross-origin ACAO (same-origin only); "*" sends non-credentialed wildcard;
+// explicit origins echo matching origins with Vary: Origin and credentials allowed.
 func newCORSMiddleware(allowedOrigins string) func(http.Handler) http.Handler {
 	allowedOrigins = strings.TrimSpace(allowedOrigins)
-	wildcard := allowedOrigins == "" || allowedOrigins == "*"
+	wildcard := allowedOrigins == "*"
 	allowed := make(map[string]bool)
-	if !wildcard {
+	if allowedOrigins != "" && !wildcard {
 		for _, o := range strings.Split(allowedOrigins, ",") {
 			if o = strings.TrimSpace(strings.TrimSuffix(o, "/")); o != "" {
 				allowed[strings.ToLower(o)] = true
@@ -189,14 +263,8 @@ func newCORSMiddleware(allowedOrigins string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if wildcard {
-				// Echo the request's Origin header rather than "*" so
-				// credentials: include is compatible (wildcard + credentials
-				// is blocked by browsers per the Fetch spec).
-				origin := strings.TrimSuffix(r.Header.Get("Origin"), "/")
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Add("Vary", "Origin")
-			} else {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			} else if len(allowed) > 0 {
 				origin := strings.TrimSuffix(r.Header.Get("Origin"), "/")
 				if allowed[strings.ToLower(origin)] {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
@@ -205,7 +273,7 @@ func newCORSMiddleware(allowedOrigins string) func(http.Handler) http.Handler {
 				w.Header().Add("Vary", "Origin")
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Api-Key")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Api-Key, Authorization")
 			if r.Method == "OPTIONS" {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -276,11 +344,17 @@ func safeBool(patch map[string]interface{}, key string) (bool, bool) {
 
 func (s *Server) routes() {
 	s.router.Get("/health", s.handleHealth)
-	s.router.Get("/metrics", s.handlePrometheus)
-	s.router.Get("/api/v1/stream", s.handleGlobalStream) // SSE: public, outside auth group // Prometheus scrape endpoint (no auth)
+
+	// Protected telemetry / global stream endpoints
+	s.router.Group(func(r chi.Router) {
+		r.Use(s.apiKeyAuth)
+		r.Use(s.requireAdminIfMultiUser)
+		r.Get("/metrics", s.handlePrometheus)
+		r.Get("/api/v1/stream", s.handleGlobalStream)
+	})
 
 	// Auth: login endpoint outside API key auth — login is how you get the JWT
-	s.router.Post("/api/v1/auth/login", s.handleLogin)
+	s.router.With(s.loginRateLimitMiddleware).Post("/api/v1/auth/login", s.handleLogin)
 	s.router.Post("/api/v1/auth/logout", s.handleLogout)
 
 	// OIDC/SSO: public endpoints for OAuth2 flow (no auth required)
@@ -290,6 +364,7 @@ func (s *Server) routes() {
 
 	s.router.Route("/api/v1", func(r chi.Router) {
 		r.Use(s.apiKeyAuth)
+		r.Use(s.requireAdminIfMultiUser)
 		r.Use(bodyLimitMiddleware(1 << 20)) // 1 MiB body limit
 		// Deterministic offline spec runner
 		r.Post("/specs/run", s.handleRunDeterministicSpec)
@@ -494,6 +569,7 @@ func (s *Server) routes() {
 	// Serve video files (behind API key auth)
 	s.router.Group(func(r chi.Router) {
 		r.Use(s.apiKeyAuth)
+		r.Use(s.requireAdminIfMultiUser)
 		r.Handle("/videos/*", http.StripPrefix("/videos/", http.FileServer(http.Dir("/data/videos"))))
 		r.Handle("/screenshots/*", http.StripPrefix("/screenshots/", http.FileServer(http.Dir("/data/screenshots"))))
 	})
